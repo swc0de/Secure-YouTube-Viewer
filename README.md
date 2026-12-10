@@ -1,6 +1,7 @@
 # Secure YouTube Viewer
 
-A small privacy-focused desktop YouTube player in Python (tkinter + yt-dlp + VLC).
+A small privacy-focused desktop YouTube player in Python (tkinter / CustomTkinter
++ yt-dlp + VLC), with a modern dark interface and red accents.
 Search YouTube or paste a link / 11-character video ID, and watch the video inside
 the app. No browser, no Google JavaScript, no cookies, no account, and nothing
 saved to disk.
@@ -8,7 +9,17 @@ saved to disk.
 | File | What it does |
 |---|---|
 | `main.pyw` | Entry point. `.pyw` runs with `pythonw` on Windows, so no console window. |
-| `ui.py` | tkinter window: search bar, results grid, embedded player and controls. |
+| `theme.py` | Design tokens: every colour, font size, spacing step, radius and animation timing. |
+| `ui/app.py` | Main window: wires the sidebar, top bar, views, worker threads, player and proxy together. |
+| `ui/sidebar.py` | Collapsible left navigation (Home, Search, Settings & Proxy) with privacy status. |
+| `ui/topbar.py` | Top bar with the large rounded search field and proxy status chip. |
+| `ui/cards.py` | Video cards, shimmering skeleton loaders and the responsive results grid. |
+| `ui/player_view.py` | Video stage with an auto-hiding control bar, plus title and channel. |
+| `ui/settings_view.py`, `ui/home_view.py` | Settings (proxy) page and the home screen. |
+| `ui/widgets.py` | Shared pieces: buttons, toasts, empty/error states, spinner, animation. |
+| `ui/icons.py` | Icons drawn with Pillow at startup (nothing downloaded or loaded from files). |
+| `ui/worker.py` | Background threads; results are handed back to Tk with `root.after()`. |
+| `ui/ctk_setup.py` | Imports CustomTkinter without letting it write fonts to disk (see Privacy). |
 | `youtube.py` | Input validation, yt-dlp search and stream lookup, in-memory thumbnails. |
 | `player.py` | python-vlc wrapper that draws the video inside the Tk window. |
 | `relay.py` | Local stream relay used when a proxy is set (see "Proxy / Tor"). |
@@ -38,10 +49,16 @@ saved to disk.
    ```
    On Linux and macOS, use `python3 main.pyw`.
 
-### Keyboard / mouse
+### Using it
 
-Space: play/pause · ←/→: seek 5 s · F or F11 or double-click the video: fullscreen ·
-Esc: leave fullscreen, then back to results · click or drag the seek bar to jump.
+- **Sidebar:** Home, Search, and Settings & Proxy. Click ☰ to collapse it to icons.
+- **Search bar:** type a query, or paste a YouTube link or an 11-character video ID,
+  then press Enter.
+- **Player:** click the video to play/pause, double-click for fullscreen. Hover
+  the red seek bar to preview a time, and click or drag to jump. The controls
+  fade out after 3 seconds without mouse movement and come back when you move the mouse.
+- **Keyboard:** Space: play/pause · ←/→: seek 5 s · F or F11: fullscreen ·
+  Esc: leave fullscreen, then back to results.
 
 ## Keeping yt-dlp up to date
 
@@ -62,7 +79,7 @@ build.bat
 
 This produces `dist\SecureYouTubeViewer.exe`, a single file built with PyInstaller
 `--onefile --windowed` (no console). It includes python-vlc, yt-dlp (with its JS
-challenge solver), Pillow and requests. **VLC itself is not bundled**: the .exe
+challenge solver), CustomTkinter (with its theme and font files), Pillow and requests. **VLC itself is not bundled**: the .exe
 uses the VLC installed on the PC. Linux/macOS: `./build.sh`. PyInstaller only
 builds for the OS it runs on, so build the .exe on Windows.
 
@@ -81,14 +98,22 @@ builds for the OS it runs on, so build the .exe on Windows.
   PyInstaller deletes when the app exits.
 - **No cookies, ever.** No cookie file, no browser cookies, and cookies sent by
   servers are refused.
+- **The UI writes nothing either.** On Linux, CustomTkinter normally copies its
+  fonts into `~/.fonts` at import. The app blocks that copy and registers the same
+  fonts in memory with fontconfig instead (on Windows CustomTkinter already loads
+  them privately). Icons, the logo, thumbnails, avatars and badges are all drawn
+  with Pillow in memory. The theme is fixed to dark, so the OS is never queried
+  for its theme.
 - **One fixed, generic desktop User-Agent** for every request, including VLC's.
 - **Input is validated.** Video IDs must match `^[A-Za-z0-9_-]{11}$`, links are
   accepted only from YouTube hosts, and search queries are limited to 100 characters.
-- **No console window**, no `print()`. Errors appear in message boxes.
+- **No console window**, no `print()`. Errors appear as in-app notifications and
+  error panels. Only fatal problems (such as VLC missing) use a message box.
 
 ### Proxy / VPN / Tor
 
-Click **Proxy** in the toolbar and enter for example:
+Open **Settings & Proxy** in the sidebar (or click the Direct / Proxy chip in the
+top bar) and enter for example:
 
 - Tor: `socks5h://127.0.0.1:9050` (the `h` makes the proxy resolve hostnames, so
   DNS lookups don't leak either)

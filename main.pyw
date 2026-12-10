@@ -98,9 +98,17 @@ def main():
 
     missing = []
     for module, package in (("yt_dlp", "yt-dlp"), ("requests", "requests"),
-                            ("PIL", "Pillow"), ("vlc", "python-vlc")):
+                            ("PIL", "Pillow"), ("customtkinter", "customtkinter"),
+                            ("vlc", "python-vlc")):
         try:
-            __import__(module)
+            if module == "customtkinter":
+                # Only check it's installed: it must be imported through
+                # ui.ctk_setup so it can't write fonts to disk.
+                import importlib.util
+                if importlib.util.find_spec(module) is None:
+                    raise ImportError(module)
+            else:
+                __import__(module)
         except ImportError:
             missing.append(package)
         except Exception:
@@ -109,9 +117,9 @@ def main():
         _fatal("Some Python packages are missing: " + ", ".join(missing) +
                "\n\nInstall them with:\n    pip install -r requirements.txt")
 
-    from ui import App
+    from ui import App, create_root
 
-    root = tk.Tk()
+    root = create_root()
 
     def excepthook(exc_type, exc, tb):
         from tkinter import messagebox

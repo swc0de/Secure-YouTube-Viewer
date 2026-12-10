@@ -70,6 +70,7 @@ class Stream:
     url: str
     duration: int | None
     http_headers: dict
+    channel: str = ""
 
 
 # --------------------------------------------------------------------------
@@ -248,6 +249,7 @@ def resolve_stream(video_id: str, proxy: str | None) -> Stream:
         url=url,
         duration=int(info["duration"]) if info.get("duration") else None,
         http_headers=headers,
+        channel=info.get("channel") or info.get("uploader") or "",
     )
 
 

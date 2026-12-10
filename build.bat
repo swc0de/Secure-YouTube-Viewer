@@ -14,6 +14,7 @@ python -m PyInstaller --noconfirm --clean ^
   --hidden-import PIL._tkinter_finder ^
   --collect-submodules yt_dlp ^
   --collect-all yt_dlp_ejs ^
+  --collect-all customtkinter ^
   --hidden-import socks ^
   main.pyw || goto :error
 

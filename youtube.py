@@ -34,7 +34,18 @@ USER_AGENT = (
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 MAX_QUERY_LEN = 100
 SEARCH_RESULTS = 30
-STREAM_FORMAT = "best[ext=mp4][acodec!=none][vcodec!=none]/best"
+# Formats are chosen by this app (see VideoInfo.select), not by yt_dlp, so it
+# only needs to list them. This selector just keeps extract_info from failing.
+LIST_FORMATS = "bv*+ba/b"
+
+# The quality menu. Above 720p YouTube only serves separate video and audio
+# streams; those are played as one by giving VLC the audio as an input slave.
+QUALITY_LADDER = (2160, 1440, 1080, 720, 480, 360)
+AUTO = "auto"
+AUDIO_ONLY = "audio"
+AUTO_MAX_HEIGHT = 1080   # "Auto" picks the best quality up to this
+# Prefer codecs every VLC build decodes well (in hardware where possible).
+_VCODEC_RANK = ("avc1", "vp9", "vp09", "av01")
 
 _PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
 _YT_HOSTS = {
@@ -67,13 +78,316 @@ class SearchResult:
 
 
 @dataclass(frozen=True)
-class Stream:
+class MediaFormat:
+    format_id: str
+    url: str
+    ext: str
+    vcodec: str | None       # None for audio-only formats
+    acodec: str | None       # None for video-only formats
+    height: int | None       # quality class: 1080 for "1080p", also for 1920x800
+    fps: float | None
+    tbr: float | None        # bitrate in kbit/s
+    language: str | None
+    note: str
+
+    @property
+    def has_video(self) -> bool:
+        return self.vcodec is not None
+
+    @property
+    def has_audio(self) -> bool:
+        return self.acodec is not None
+
+
+@dataclass(frozen=True)
+class Subtitle:
+    lang: str
+    name: str
+    url: str
+    auto: bool         # automatic captions (speech recognition / auto-translated)
+    original: bool = False  # the original-language automatic captions
+
+
+@dataclass(frozen=True)
+class Chapter:
+    start: float
+    end: float
+    title: str
+
+
+@dataclass(frozen=True)
+class AudioTrack:
+    lang: str
+    name: str
+    default: bool
+
+
+@dataclass(frozen=True)
+class Selection:
+    """What to give VLC: one URL, or a video URL plus an audio slave."""
+    quality: str                  # a QUALITY_LADDER height as text, AUTO or AUDIO_ONLY
+    video: MediaFormat | None
+    audio: MediaFormat | None
+
+    @property
+    def main(self) -> MediaFormat:
+        return self.video or self.audio
+
+    @property
+    def audio_slave(self) -> MediaFormat | None:
+        return self.audio if self.video is not None else None
+
+    @property
+    def height(self) -> int | None:
+        return self.video.height if self.video else None
+
+    @property
+    def fps(self) -> float:
+        return (self.video.fps if self.video and self.video.fps else 0) or 30.0
+
+    @property
+    def label(self) -> str:
+        if self.video is None:
+            return "Audio only"
+        return quality_label(self.video.height)
+
+
+def quality_label(height) -> str:
+    if height is None:
+        return "Audio only"
+    return f"{height}p"
+
+
+@dataclass
+class VideoInfo:
+    """Everything the player needs about one video. Kept in memory only."""
     video_id: str
     title: str
-    url: str
+    channel: str
     duration: int | None
     http_headers: dict
-    channel: str = ""
+    formats: list[MediaFormat]
+    subtitles: list[Subtitle]
+    chapters: list[Chapter]
+
+    # -- quality ------------------------------------------------------------
+
+    def qualities(self) -> list[str]:
+        """Menu entries the video really offers: AUTO, heights high to low, AUDIO_ONLY."""
+        heights = {f.height for f in self.formats if f.has_video and f.height}
+        out = [AUTO] + [str(h) for h in QUALITY_LADDER if h in heights]
+        if any(f.has_audio for f in self.formats):
+            out.append(AUDIO_ONLY)
+        return out
+
+    def select(self, quality: str = AUTO, audio_lang: str | None = None) -> Selection:
+        """Pick the formats for a menu entry. Falls back to the closest lower quality."""
+        if quality == AUDIO_ONLY:
+            audio = self._best_audio(audio_lang)
+            if audio is not None:
+                return Selection(AUDIO_ONLY, None, audio)
+            quality = AUTO
+        heights = sorted({f.height for f in self.formats if f.has_video and f.height},
+                         reverse=True)
+        if not heights:
+            raise YouTubeError("No playable video stream was found.")
+        if quality == AUTO:
+            limit = AUTO_MAX_HEIGHT
+        else:
+            try:
+                limit = int(quality)
+            except ValueError:
+                limit = AUTO_MAX_HEIGHT
+        target = next((h for h in heights if h <= limit), heights[-1])
+        candidates = [f for f in self.formats if f.has_video and f.height == target]
+        audio = self._best_audio(audio_lang)
+        muxed = [f for f in candidates if f.has_audio]
+        video_only = [f for f in candidates if not f.has_audio]
+        # A muxed file carries the default audio track. Use it unless another
+        # language was chosen (then: video-only + that audio as a slave).
+        muxed_lang = muxed[0].language if muxed else None
+        if muxed and muxed_lang is None:
+            default = self._best_audio(None)
+            muxed_lang = default.language if default else None
+        if muxed and (audio_lang is None or audio is None or not video_only
+                      or muxed_lang is None or muxed_lang == audio.language):
+            return Selection(quality, max(muxed, key=lambda f: f.tbr or 0), None)
+        if audio is None:
+            if muxed:
+                return Selection(quality, max(muxed, key=lambda f: f.tbr or 0), None)
+            raise YouTubeError("No audio stream was found for this video.")
+        video = min(video_only, key=_video_rank)
+        return Selection(quality, video, audio)
+
+    # -- audio --------------------------------------------------------------
+
+    def audio_tracks(self) -> list[AudioTrack]:
+        """Distinct audio languages (dubbed tracks). One entry means "no choice"."""
+        tracks: dict[str, AudioTrack] = {}
+        for f in self.formats:
+            if f.has_video or not f.has_audio:
+                continue
+            lang = f.language or "und"
+            name = (f.note.split(",")[0].strip() or lang)
+            default = "default" in f.note or "original" in f.note
+            if lang not in tracks or (default and not tracks[lang].default):
+                tracks[lang] = AudioTrack(lang, name, default)
+        return sorted(tracks.values(), key=lambda t: (not t.default, t.name.lower()))
+
+    def _best_audio(self, lang: str | None) -> MediaFormat | None:
+        audio = [f for f in self.formats if f.has_audio and not f.has_video]
+        if not audio:
+            return None
+        if lang:
+            chosen = [f for f in audio if (f.language or "und") == lang]
+            audio = chosen or audio
+        if len({f.language for f in audio}) > 1:  # default / original track first
+            default = [f for f in audio if "default" in f.note or "original" in f.note]
+            audio = default or audio
+        plain = [f for f in audio if "DRC" not in f.note]  # skip dynamic-range-compressed copies
+        audio = plain or audio
+        return max(audio, key=lambda f: ((f.acodec or "").startswith("mp4a"), f.tbr or 0))
+
+    # -- chapters -----------------------------------------------------------
+
+    def chapter_at(self, seconds: float) -> Chapter | None:
+        for chapter in self.chapters:
+            if chapter.start <= seconds < chapter.end:
+                return chapter
+        return None
+
+
+def _video_rank(f: MediaFormat):
+    codec = (f.vcodec or "").split(".")[0]
+    rank = _VCODEC_RANK.index(codec) if codec in _VCODEC_RANK else len(_VCODEC_RANK)
+    return (rank, -(f.fps or 0), -(f.tbr or 0))
+
+
+def _quality_class(f: dict) -> int | None:
+    m = re.match(r"(\d{3,4})p", f.get("format_note") or "")
+    if m:
+        return int(m.group(1))
+    w, h = f.get("width"), f.get("height")
+    if w and h:
+        return min(w, h)
+    return h
+
+
+def _safe_url(url) -> bool:
+    """Only https URLs are ever handed to VLC or the relay."""
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and bool(parsed.hostname)
+
+
+def _is_youtube_text_url(url) -> bool:
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and parsed.hostname in _YT_HOSTS
+
+
+def parse_video_info(info: dict) -> VideoInfo:
+    """Turn a yt_dlp info dict into a VideoInfo (no network access)."""
+    video_id = info.get("id") or ""
+    if not is_video_id(video_id):
+        raise YouTubeError("YouTube returned an unexpected video ID.")
+    formats = []
+    for f in info.get("formats") or []:
+        vcodec = f.get("vcodec")
+        acodec = f.get("acodec")
+        vcodec = None if vcodec in (None, "none") else vcodec
+        acodec = None if acodec in (None, "none") else acodec
+        if not vcodec and not acodec:
+            continue  # storyboards
+        # Plain progressive HTTPS only: no HLS/DASH manifests.
+        if f.get("protocol") not in ("https", "http") or not _safe_url(f.get("url")):
+            continue
+        formats.append(MediaFormat(
+            format_id=str(f.get("format_id") or ""),
+            url=f["url"],
+            ext=f.get("ext") or "",
+            vcodec=vcodec,
+            acodec=acodec,
+            height=_quality_class(f) if vcodec else None,
+            fps=float(f["fps"]) if f.get("fps") else None,
+            tbr=float(f.get("tbr") or f.get("abr") or f.get("vbr") or 0) or None,
+            language=f.get("language"),
+            note=f.get("format_note") or "",
+        ))
+    headers = {}
+    for f in info.get("formats") or []:
+        if f.get("http_headers"):
+            headers = dict(f["http_headers"])
+            break
+    headers.update(info.get("http_headers") or {})
+    headers["User-Agent"] = USER_AGENT
+    for name in list(headers):
+        if name.lower() == "cookie":
+            del headers[name]
+    return VideoInfo(
+        video_id=video_id,
+        title=info.get("title") or video_id,
+        channel=info.get("channel") or info.get("uploader") or "",
+        duration=int(info["duration"]) if info.get("duration") else None,
+        http_headers=headers,
+        formats=formats,
+        subtitles=_parse_subtitles(info),
+        chapters=_parse_chapters(info),
+    )
+
+
+def _pick_sub_url(entries) -> str | None:
+    by_ext = {e.get("ext"): e.get("url") for e in entries or [] if _is_youtube_text_url(e.get("url"))}
+    # SRT straight from YouTube: VLC reads it natively, no conversion needed.
+    return by_ext.get("srt") or by_ext.get("vtt")
+
+
+def _parse_subtitles(info: dict) -> list[Subtitle]:
+    subs: list[Subtitle] = []
+    for lang, entries in (info.get("subtitles") or {}).items():
+        if lang == "live_chat":
+            continue
+        url = _pick_sub_url(entries)
+        if url:
+            name = (entries[0].get("name") if entries else None) or lang
+            subs.append(Subtitle(lang, name, url, auto=False))
+    subs.sort(key=lambda s: s.name.lower())
+    auto = info.get("automatic_captions") or {}
+    originals = [lang for lang in auto if lang.endswith("-orig")]
+    covered = set()
+    for lang in originals:
+        url = _pick_sub_url(auto[lang])
+        base = lang[:-5]
+        if url:
+            name = (auto[lang][0].get("name") or base).replace(" (Original)", "")
+            subs.append(Subtitle(base, f"{name} (auto-generated)", url, auto=True, original=True))
+            covered.add(base)
+    translated = []
+    for lang, entries in auto.items():
+        if lang.endswith("-orig") or lang in covered:
+            continue
+        url = _pick_sub_url(entries)
+        if url:
+            name = (entries[0].get("name") if entries else None) or lang
+            translated.append(Subtitle(lang, f"{name} (auto-translated)", url, auto=True))
+    translated.sort(key=lambda s: s.name.lower())
+    return subs + translated
+
+
+def _parse_chapters(info: dict) -> list[Chapter]:
+    chapters = []
+    for c in info.get("chapters") or []:
+        try:
+            start, end = float(c["start_time"]), float(c["end_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end > start:
+            chapters.append(Chapter(start, end, (c.get("title") or "").strip() or "Chapter"))
+    return chapters if len(chapters) > 1 else []
 
 
 # --------------------------------------------------------------------------
@@ -190,7 +504,10 @@ def _ydl_opts(proxy: str | None, **extra) -> dict:
         # Never download extra solver code from the internet at run time.
         "remote_components": [],
         # Turn "3 days ago" in listings into an (approximate) upload time.
-        "extractor_args": {"youtubetab": {"approximate_date": [""]}},
+        "extractor_args": {"youtubetab": {"approximate_date": [""]},
+                           # The app plays plain progressive streams only, so
+                           # don't fetch HLS / DASH manifests it would ignore.
+                           "youtube": {"skip": ["hls", "dash"]}},
     }
     if proxy:
         opts["proxy"] = proxy
@@ -425,30 +742,21 @@ def fetch_top(category: str, proxy: str | None, count: int = HOME_COUNT,
     return feed
 
 
-def resolve_stream(video_id: str, proxy: str | None) -> Stream:
+def resolve_video(video_id: str, proxy: str | None) -> VideoInfo:
+    """Look up a video's formats, subtitles and chapters (nothing is downloaded)."""
     if not is_video_id(video_id):
         raise InputError("Invalid video ID.")
-    opts = _ydl_opts(proxy, format=STREAM_FORMAT)
+    opts = _ydl_opts(proxy, format=LIST_FORMATS)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(
                 f"https://www.youtube.com/watch?v={video_id}", download=False)
     except Exception as exc:
         raise _friendly(exc) from None
-    url = info.get("url")
-    if not url:
-        raise YouTubeError("No playable stream with both audio and video was found.")
-    headers = dict(info.get("http_headers") or {})
-    headers["User-Agent"] = USER_AGENT
-    headers.pop("Cookie", None)
-    return Stream(
-        video_id=video_id,
-        title=info.get("title") or video_id,
-        url=url,
-        duration=int(info["duration"]) if info.get("duration") else None,
-        http_headers=headers,
-        channel=info.get("channel") or info.get("uploader") or "",
-    )
+    video = parse_video_info(info)
+    if not video.formats:
+        raise YouTubeError("No playable stream was found for this video.")
+    return video
 
 
 # --------------------------------------------------------------------------

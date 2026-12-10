@@ -65,6 +65,19 @@ class _Pen:
         else:
             self.d.rounded_rectangle(box, radius=r * self.k, outline=self.rgb, width=self.w)
 
+    def text(self, cx, cy, text, size):
+        """Centered text (e.g. the "10" in the skip icons), drawn with the UI font."""
+        from PIL import ImageFont
+
+        from .ctk_setup import FONT_MEDIUM
+        try:
+            font = ImageFont.truetype(FONT_MEDIUM, max(4, int(size * self.k)))
+        except OSError:
+            font = ImageFont.load_default()
+        x0, y0, x1, y1 = self.d.textbbox((0, 0), text, font=font)
+        x, y = self.p(cx, cy)
+        self.d.text((x - (x1 - x0) / 2 - x0, y - (y1 - y0) / 2 - y0), text, font=font, fill=self.rgb)
+
     def done(self, size):
         return self.img.resize((size, size), Image.LANCZOS)
 
@@ -218,6 +231,71 @@ def _trending(p):
     p.line((15, 7.5), (20.5, 7.5), (20.5, 13))
 
 
+def _skip_back(p):
+    p.arc(12, 12.5, 8, 270, 560)
+    p.poly((8.2, 4.5), (12.6, 1.4), (12.6, 7.6))
+    p.text(12, 13.2, "10", 7.5)
+
+
+def _skip_fwd(p):
+    p.arc(12, 12.5, 8, 340, 630)
+    p.poly((15.8, 4.5), (11.4, 1.4), (11.4, 7.6))
+    p.text(12, 13.2, "10", 7.5)
+
+
+def _captions(p):
+    p.rrect(3, 5.5, 21, 18.5, 2.5)
+    p.text(12, 12.2, "CC", 7.5)
+
+
+def _loop(p):
+    p.line((5, 11), (5, 8.5), (17.5, 8.5))
+    p.poly((16.5, 5.5), (20.5, 8.5), (16.5, 11.5))
+    p.line((19, 13), (19, 15.5), (6.5, 15.5))
+    p.poly((7.5, 12.5), (3.5, 15.5), (7.5, 18.5))
+
+
+def _ab(p):
+    p.text(6.5, 12.2, "A", 9)
+    p.line((10.5, 12), (13.5, 12), width=1.6)
+    p.text(17.5, 12.2, "B", 9)
+
+
+def _chapters(p):
+    for y in (6.5, 12, 17.5):
+        p.circle(5, y, 1.3, fill=True)
+        p.line((9, y), (20, y))
+
+
+def _pip(p):
+    p.rrect(2.5, 4.5, 21.5, 19.5, 2)
+    p.rrect(11.5, 11.5, 19, 17, 1, fill=True)
+
+
+def _keyboard(p):
+    p.rrect(2.5, 6, 21.5, 18, 2)
+    for x in (6.5, 10, 13.5, 17):
+        p.circle(x, 10, 0.9, fill=True)
+    p.line((7.5, 14.5), (16.5, 14.5), width=1.6)
+
+
+def _music(p):
+    p.line((9.5, 17), (9.5, 5), (19, 3.5), (19, 15))
+    p.circle(7, 17, 2.6, fill=True)
+    p.circle(16.5, 15, 2.6, fill=True)
+
+
+def _tune(p):
+    for y, x in ((7, 15), (12, 8), (17, 13)):
+        p.line((4, y), (20, y), width=1.6)
+        p.circle(x, y, 2.2, fill=True)
+
+
+def _skip_next(p):
+    p.poly((5, 5), (15, 12), (5, 19))
+    p.rrect(16.5, 5, 19, 19, 0.8, fill=True)
+
+
 def _logo(p):
     # The app mark: a red shield with a white play triangle.
     p.rgb = theme.hex_to_rgb(theme.ACCENT) + (255,)
@@ -235,7 +313,9 @@ _DRAW = {
     "menu": _menu, "back": _back, "close": _close, "info": _info, "alert": _alert,
     "check": _check, "warning": _warning, "video": _video, "wifi_off": _wifi_off,
     "globe": _globe, "eye_off": _eye_off, "logo": _logo, "refresh": _refresh,
-    "trending": _trending,
+    "trending": _trending, "skip_back": _skip_back, "skip_fwd": _skip_fwd,
+    "captions": _captions, "loop": _loop, "ab": _ab, "chapters": _chapters, "pip": _pip,
+    "keyboard": _keyboard, "music": _music, "tune": _tune, "skip_next": _skip_next,
 }
 
 

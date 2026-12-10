@@ -50,6 +50,11 @@ CONTROL_TRACK = "#3a3a3a"
 CONTROL_ICON = "#f1f1f1"
 CONTROL_HOVER = "#262626"
 TOOLTIP_BG = "#262626"
+CHAPTER_GAP_BG = "#0d0d0d"  # gaps between chapter segments on the seek bar
+AB_REGION = "#ff3b3b"       # A-B repeat section on the seek bar
+MENU_BG = "#1c1c1c"         # pop-up menus and the settings panel over the video
+MENU_BORDER = "#303030"
+OVERLAY_SCRIM = "#000000"
 
 # ------------------------------------------------------------- typography
 FONT_FAMILY = "Roboto"      # replaced by configure_fonts() if unavailable
@@ -106,6 +111,14 @@ HERO_BUTTON_W = 132
 CHIP_H = 34
 
 CONTROL_H = 64
+CONTROL_BTN = 36            # width of one icon button in the control bar
+PILL_W = 58                 # speed / quality text buttons
+MENU_W = 248
+MENU_ITEM_H = 34
+MENU_MAX_H = 380
+PANEL_W = 340               # video settings panel
+PIP_SIZE = (432, 243)       # mini player, 16:9
+PIP_BAR_H = 40
 SEEK_HIT_H = 18             # clickable height of the seek bar
 SEEK_H = 4
 SEEK_H_HOVER = 6
@@ -124,6 +137,8 @@ TOAST_MS = 4000
 TOAST_ERROR_MS = 6500
 SHIMMER_PERIOD_MS = 1400
 TICK_MS = 250
+TICK_AB_MS = 80             # faster polling while an A-B loop is active
+UP_NEXT_S = 5               # autoplay countdown
 
 # ----------------------------------------------------------------- scaling
 SCALE = 1.0

@@ -14,15 +14,19 @@ saved to disk.
 | `ui/sidebar.py` | Collapsible left navigation (Home, Search, Settings & Proxy) with privacy status. |
 | `ui/topbar.py` | Top bar with the large rounded search field and proxy status chip. |
 | `ui/cards.py` | Video cards, shimmering skeleton loaders and the responsive results grid. |
-| `ui/player_view.py` | Video stage with an auto-hiding control bar, plus title and channel. |
+| `ui/player_view.py` | Video stage with the auto-hiding control bar, menus, settings panel and overlays. |
+| `ui/playback.py` | Playback controller: quality, subtitles, speed, volume, loop, A-B, chapters, autoplay, mini player. All settings in memory. |
+| `ui/controlbar.py` | The control bar: red seek bar with chapter segments and A-B markers, buttons, volume. |
+| `ui/player_panels.py` | Pop-up menus, the slide-out video settings panel, the shortcuts overlay and the "Up next" card. |
+| `ui/pip.py` | The always-on-top mini player window. |
 | `ui/home_view.py` | Home page: category chips, the featured #1 video and the ranked #2–#25 grid. |
 | `ui/settings_view.py` | Settings (proxy) page. |
 | `ui/widgets.py` | Shared pieces: buttons, toasts, empty/error states, spinner, animation. |
 | `ui/icons.py` | Icons drawn with Pillow at startup (nothing downloaded or loaded from files). |
 | `ui/worker.py` | Background threads; results are handed back to Tk with `root.after()`. |
 | `ui/ctk_setup.py` | Imports CustomTkinter without letting it write fonts to disk (see Privacy). |
-| `youtube.py` | Input validation, yt-dlp search, the Home page's top-videos sources, stream lookup, in-memory thumbnails. |
-| `tests/` | Offline unit tests for the Home page's fallback chain (`python -m unittest discover -s tests`). |
+| `youtube.py` | Input validation, yt-dlp search, the Home page's top-videos sources, format / subtitle / chapter lookup, in-memory thumbnails. |
+| `tests/` | Offline unit tests for the Home page's fallback chain and the format / subtitle / chapter parsing (`python -m unittest discover -s tests`). |
 | `player.py` | python-vlc wrapper that draws the video inside the Tk window. |
 | `relay.py` | Local stream relay used when a proxy is set (see "Proxy / Tor"). |
 | `build.bat` / `build.sh` | PyInstaller build of a single, console-less executable. |
@@ -62,12 +66,80 @@ saved to disk.
 - **Search bar:** type a query, or paste a YouTube link or an 11-character video ID,
   then press Enter.
 - **Player:** click the video to play/pause, double-click for fullscreen. Hover
-  the red seek bar to preview a time, and click or drag to jump. The controls
-  fade out after 3 seconds without mouse movement and come back when you move the mouse.
-- **Keyboard:** Space: play/pause · ←/→: seek 5 s · F or F11: fullscreen ·
-  Esc: leave fullscreen, then back to the page you came from.
+  the red seek bar to preview a time (and the chapter name), and click or drag to
+  jump. The controls fade out after 3 seconds without mouse movement and come back
+  when you move the mouse. Everything below also works in fullscreen.
 - **Back** in the player returns to the page you opened the video from (Home or
   the search results).
+
+### Player controls
+
+The control bar, from left to right: play/pause, back 10 s, forward 10 s, next
+video, mute, volume (hover it to see the %), time and current chapter; then loop,
+A-B repeat, chapters, subtitles, speed, quality, the settings gear, mini player and
+fullscreen. On a narrow window the less important buttons are hidden; their
+keyboard shortcuts and the settings panel still work.
+
+- **Quality:** Auto (up to 1080p), 2160p, 1440p, 1080p, 720p, 480p, 360p or Audio
+  only. The menu lists only what the video actually offers. Up to 360p (sometimes
+  720p) YouTube serves one file with sound; above that video and audio are separate
+  streams, and VLC plays the audio as an *input slave* next to the video, in sync.
+  No ffmpeg, no merging, no temporary files. Changing quality keeps your position
+  (and keeps it paused if it was paused).
+- **Speed:** 0.25× to 2× from the speed menu, or `<` / `>`.
+- **Volume:** mute button and slider. Turn on **Volume boost** in the settings panel
+  to go up to 200 % (the part above 100 % is drawn red).
+- **Loop** repeats the whole video. **A-B repeat** loops a section: press `B` (or the
+  A-B button) once to mark the start, again to mark the end, and a third time to
+  turn it off. The section shows on the seek bar.
+- **Chapters:** when the uploader added chapters, the seek bar is split into
+  segments, the current chapter is shown next to the time, and the chapters button
+  lists them all; click one to jump to it.
+- **Subtitles / CC:** the CC menu lists the uploader's subtitles, YouTube's
+  auto-generated captions in the original language, and auto-translations. `C`
+  switches the last-used language on and off. Subtitles are SRT, loaded by VLC
+  straight from YouTube (or through the relay with a proxy); nothing is saved.
+- **Autoplay next:** when a video ends, the next one from the list you picked it
+  from (Home or the search results) starts after a 5-second "Up next" countdown.
+  Turn it off in the settings panel. `N` skips to the next video at any time.
+- **Mini player:** the mini player button (or `P`) moves the video into a small
+  window that stays on top of other windows and keeps playing while you browse.
+  Click it to pause, double-click it or press "Bring it back" to return.
+- **Video settings panel** (gear, or `S`) slides out over the video:
+  brightness, contrast, saturation, hue and gamma (with Reset); aspect ratio / zoom
+  (Fit, Fill, 16:9, 4:3, 21:9); audio delay and subtitle delay; the audio track when
+  a video has dubbed tracks; and switches for loop, autoplay and volume boost.
+- **Frame by frame:** when paused, `.` shows the next frame exactly. `,` goes back
+  one frame, but VLC 3 can only step forwards precisely, so going back shows the
+  nearest frame VLC can decode there, which may be a little earlier.
+
+Every one of these settings is kept **in memory only** and resets when you close
+the app. Nothing is written to a settings file, and there are no screenshots.
+
+### Keyboard shortcuts
+
+Shortcuts work in the player (and in the mini player window). They are ignored
+while you are typing in the search box. Press `?` in the player to see this list.
+
+| Key | Action |
+|---|---|
+| Space or K | Play / pause |
+| ← / → | Back / forward 5 s |
+| Shift + ← / → | Back / forward 10 s |
+| ↑ / ↓ | Volume up / down 5 % |
+| M | Mute / unmute |
+| 0 – 9 | Jump to 0 % – 90 % of the video |
+| < / > | Slower / faster (0.25× – 2×) |
+| , / . | Previous / next frame (while paused) |
+| L | Loop on / off |
+| B | A-B repeat: set A, set B, clear |
+| C | Captions on / off |
+| N | Next video |
+| P | Mini player on / off |
+| S | Video settings panel |
+| F or F11 | Fullscreen |
+| ? | Show / hide the shortcuts list |
+| Esc | Close a menu or panel, then leave fullscreen, then go back |
 
 ### Where the Home page list comes from
 
@@ -127,7 +199,8 @@ builds for the OS it runs on, so build the .exe on Windows.
 ## Privacy: what the app does
 
 - **Talks only to YouTube**: search pages, chart playlists and the player page (www.youtube.com),
-  thumbnails (i.ytimg.com) and the video stream (*.googlevideo.com). No Google
+  thumbnails (i.ytimg.com), the video and audio streams (*.googlevideo.com) and
+  subtitles (www.youtube.com). No Google
   scripts are run in a browser, and there is no ad or analytics traffic.
 - **Saves nothing to disk.** No history, settings, logs or cookies. yt-dlp runs
   with `cachedir=False` and a logger that discards everything. Thumbnails exist
@@ -145,7 +218,8 @@ builds for the OS it runs on, so build the .exe on Windows.
   them privately). Icons, the logo, thumbnails, avatars and badges are all drawn
   with Pillow in memory. The theme is fixed to dark, so the OS is never queried
   for its theme.
-- **One fixed, generic desktop User-Agent** for every request, including VLC's.
+- **One fixed, generic desktop User-Agent** for every request, including VLC's
+  (for the video, the separate audio track and subtitles alike).
 - **Input is validated.** Video IDs must match `^[A-Za-z0-9_-]{11}$`, links are
   accepted only from YouTube hosts, and search queries are limited to 100 characters.
 - **No console window**, no `print()`. Errors appear as in-app notifications and
@@ -161,16 +235,18 @@ top bar) and enter for example:
 - An HTTP proxy: `http://127.0.0.1:8080`
 
 The setting exists **only in memory** and is gone when you close the app. It
-applies to yt-dlp (`proxy` option), to thumbnail downloads (requests), and to the
-video stream.
+applies to yt-dlp (`proxy` option), to thumbnail downloads (requests), and to
+everything VLC plays: the video, the separate audio track and subtitles.
 
 About VLC and proxies: VLC 3's `--http-proxy` option only applies to plain
 `http://` URLs. YouTube streams are `https://`, and VLC's HTTPS code ignores that
 option and can't use SOCKS at all. In testing, VLC 3.0.20 sent an `https://` request
 nowhere near the configured proxy. So when a proxy is set, VLC plays from
 a relay on `127.0.0.1` inside the app, and the relay fetches the stream through
-your proxy. In that mode VLC makes no internet connections at all, and seeking
-still works because Range requests are passed through.
+your proxy. Every stream VLC opens goes through it: above 720p the video, the
+separate audio stream and the subtitle file each get their own relay address. In
+that mode VLC makes no internet connections at all, and seeking still works
+because Range requests are passed through.
 
 ## Privacy limits (please read)
 

@@ -5,7 +5,9 @@ https, and VLC's HTTPS stack ignores that option (it only reads the system
 http_proxy setting) and cannot use SOCKS at all, so Tor / SOCKS VPNs would be
 bypassed and YouTube would see the real IP.
 
-So when a proxy is set, VLC is pointed at http://127.0.0.1:<port>/<token>.
+So when a proxy is set, VLC is pointed at http://127.0.0.1:<port>/<token>
+(one token per stream: video, the separate audio track above 720p, and
+subtitles).
 This relay fetches the real stream with `requests` through the proxy (fixed
 User-Agent, no cookies) and passes it on, including Range requests so seeking
 works. VLC itself then never opens a connection to the internet. Nothing is
@@ -37,11 +39,13 @@ class StreamRelay:
     # -- public API -------------------------------------------------------
 
     def register(self, upstream_url: str, headers: dict) -> str:
-        """Return a local URL that serves `upstream_url`. Replaces old routes."""
+        """Return a local URL that serves `upstream_url`.
+
+        Routes add up (video + audio + subtitles play at once) until clear()."""
         self._ensure_started()
         token = secrets.token_urlsafe(24)
         with self._lock:
-            self._routes = {token: (upstream_url, dict(headers))}
+            self._routes[token] = (upstream_url, dict(headers))
         host, port = self._server.server_address[:2]
         return f"http://{host}:{port}/{token}"
 

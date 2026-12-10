@@ -17,13 +17,13 @@ from PIL import ImageTk
 
 import theme
 import youtube
-from player import Player, VLCUnavailable, load_vlc, vlc_install_help
-from relay import StreamRelay
+from player import VLCUnavailable, load_vlc, vlc_install_help
 
 from . import icons
 from .cards import ResultsGrid
 from .ctk_setup import ctk
 from .home_view import HomeView
+from .playback import Playback
 from .player_view import PlayerView
 from .settings_view import SettingsView
 from .sidebar import Sidebar
@@ -55,23 +55,14 @@ class App:
     def __init__(self, root: ctk.CTk):
         self.root = root
         self.proxy: str | None = None     # in memory only, never saved
-        self.volume = 80
         self.worker = Worker(root)
-        self.player: Player | None = None
-        self.relay = StreamRelay(lambda: youtube.make_session(self._relay_proxy))
-        self._relay_proxy: str | None = None
         self._thread_local = threading.local()
 
         self.results: list[youtube.SearchResult] = []
         self.thumbs: dict[str, object] = {}   # video_id -> PIL image (memory only)
         self.last_query: str | None = None
-        self._current: youtube.SearchResult | None = None
         self._search_gen = 0
-        self._play_gen = 0
         self._fullscreen = False
-        self._error_shown = False
-        self._playing_seen = False
-        self._tick_job = None
         self._view = None
         self._return_view = "home"   # where "Back" in the player goes
         self._transition = None
@@ -104,8 +95,7 @@ class App:
                              on_refresh=lambda: self.load_home(self.home_category, refresh=True)),
             "results": ResultsGrid(self.content, on_card_click=self.play),
             "player": PlayerView(self.content, on_back=self.back_to_results,
-                                 on_toggle=self.toggle_pause, on_seek=self.seek,
-                                 on_volume=self.set_volume, on_fullscreen=self.toggle_fullscreen),
+                                 on_action=lambda *a: self.playback.handle(*a)),
             "settings": SettingsView(self.content, on_apply=self.apply_proxy,
                                      on_clear=lambda: self.set_proxy(None)),
         }
@@ -113,6 +103,8 @@ class App:
         self.home: HomeView = self.views["home"]
         self.player_view: PlayerView = self.views["player"]
         self.settings: SettingsView = self.views["settings"]
+        self.playback = Playback(self)
+        self.player_view.on_stage_resized = self.playback.on_stage_resized
         self.grid.show_state("search", "Search for something",
                              "Results appear here. You can also paste a YouTube link or video ID.",
                              header="Search")
@@ -131,7 +123,7 @@ class App:
 
     def navigate(self, key):
         if self._view == "player":
-            self.back_to_results(show=False)
+            self.leave_player()
         if key == "home":
             self.show_view("home")
         elif key == "search":
@@ -212,9 +204,12 @@ class App:
         self.topbar.set_proxy(proxy)
         self.sidebar.set_proxy(proxy)
         self.settings.set_proxy(proxy)
-        if self.player and self._view == "player":
+        if self.playback.active:
             # The running stream was opened over the old route; stop it.
-            self.back_to_results()
+            if self._view == "player":
+                self.back_to_results()
+            else:
+                self.playback.unload()
         if proxy:
             self.toast("Search, thumbnails and video now go through your proxy.", "success",
                        "Proxy enabled")
@@ -322,7 +317,7 @@ class App:
         self.last_query = query
         self.worker.cancel_pending("search")
         if self._view == "player":
-            self.back_to_results(show=False)
+            self.leave_player()
         self.show_view("results")
         self.grid.show_loading(query)
         self.worker.submit(youtube.search, query, self.proxy,
@@ -382,119 +377,34 @@ class App:
 
     # ------------------------------------------------------------ playback
 
-    def play(self, result: youtube.SearchResult):
+    @property
+    def current_view(self):
+        return self._view
+
+    @property
+    def is_fullscreen(self):
+        return self._fullscreen
+
+    def play(self, result: youtube.SearchResult, queue=None):
         if not youtube.is_video_id(result.video_id):
             return
         if self._view not in (None, "player"):
             self._return_view = self._view  # "Back" returns to the page we came from
-        if not self._ensure_player():
-            return
-        self._play_gen += 1
-        gen = self._play_gen
-        self._current = result
-        self.player_view.set_back_label(self._back_label())
-        self.root.focus_set()  # so Space / arrows reach the player, not the search box
-        self._stop_playback()
+            if queue is None:
+                queue = self._queue_for(self._view)
+        self.player_view.set_back_label(self.back_label())
+        self.root.focus_set()  # so shortcuts reach the player, not the search box
         self.show_view("player")
-        known = result.title != result.video_id
-        self.player_view.set_loading(result.title if known else "Loading…", result.channel)
-        self._error_shown = False
-        self._playing_seen = False
-        proxy = self.proxy
-        self.worker.submit(youtube.resolve_stream, result.video_id, proxy,
-                           on_ok=lambda s: self._on_stream(gen, proxy, s),
-                           on_err=lambda exc: self._on_stream_error(gen, exc))
+        self.playback.play(result, queue)
 
-    def _ensure_player(self) -> bool:
-        if self.player is not None:
-            return True
-        self.show_view("player", animated=False)
-        self.root.update_idletasks()
-        try:
-            self.player = Player(self.player_view.video_frame)
-        except VLCUnavailable:
-            self.show_view(self._view_before_player(), animated=False)
-            messagebox.showerror("VLC is not installed", vlc_install_help(), parent=self.root)
-            return False
-        return True
-
-    def _on_stream(self, gen, proxy, stream: youtube.Stream):
-        if gen != self._play_gen or self._view != "player":
-            return
-        if proxy != self.proxy:
-            return  # proxy changed while resolving; playback was cancelled
-        self.player_view.title.configure(text=stream.title)
-        self.player_view.set_channel(stream.channel or (self._current.channel if self._current else ""))
-        self.player_view.set_route(bool(proxy))
-        if proxy:
-            # VLC can't reliably use a proxy for https (see relay.py), so it
-            # plays from a localhost relay that fetches through the proxy.
-            self._relay_proxy = proxy
-            url = self.relay.register(stream.url, stream.http_headers)
-        else:
-            self.relay.clear()
-            url = stream.url
-        self.player.set_volume(self.volume)
-        self.player.play(url)
-        self._schedule_tick()
-
-    def _on_stream_error(self, gen, exc):
-        if gen != self._play_gen:
-            return
-        current = self._current
-        self.player_view.show_error(
-            "Can't play this video", str(exc),
-            actions=[("Try again", lambda: current and self.play(current), True),
-                     (self._back_label(), self.back_to_results, False)])
-
-    def _schedule_tick(self):
-        if self._tick_job is None:
-            self._tick_job = self.root.after(theme.TICK_MS, self._tick)
-
-    def _tick(self):
-        self._tick_job = None
-        if self.player is None or self._view != "player":
-            return
-        p = self.player
-        playing = p.is_playing()
-        if playing or p.state() == p.vlc.State.Paused:
-            if not self._playing_seen:
-                self._playing_seen = True
-                self.player_view.set_busy(False)
-        self.player_view.update_state(p.position(), p.time_ms(), p.length_ms(), playing,
-                                      self.volume)
-        if p.is_error() and not self._error_shown:
-            self._error_shown = True
-            message = ("VLC could not play the stream. The link may have expired, or the "
-                       "connection / proxy was refused.")
-            current = self._current
-            self.player_view.show_error(
-                "Playback failed", message,
-                actions=[("Try again", lambda: current and self.play(current), True),
-                         (self._back_label(), self.back_to_results, False)])
-            self.toast(message, "error", "Playback failed")
-        self._schedule_tick()
-
-    def toggle_pause(self):
-        if self.player and self._view == "player":
-            self.player.toggle_pause()
-            self.player_view.poke()
-            self._schedule_tick()
-
-    def seek(self, fraction):
-        if self.player:
-            self.player.set_position(fraction)
-            self.player_view.poke()
-
-    def seek_by(self, delta_ms):
-        if self.player:
-            self.player.seek_by(delta_ms)
-            self.player_view.poke()
-
-    def set_volume(self, volume):
-        self.volume = int(volume)
-        if self.player:
-            self.player.set_volume(self.volume)
+    def _queue_for(self, view):
+        """The list autoplay continues through: the page the video was picked from."""
+        if view == "home":
+            feed = self.home_feeds.get(self.home_category)
+            return list(feed.videos) if feed else []
+        if view == "results":
+            return list(self.results)
+        return []
 
     def toggle_fullscreen(self):
         if self._view != "player" and not self._fullscreen:
@@ -511,47 +421,87 @@ class App:
             self.content.grid(row=1, column=1, sticky="nsew")
         self.player_view.set_fullscreen(self._fullscreen)
 
-    def _stop_playback(self):
-        if self.player:
-            self.player.stop()
-        self.relay.clear()
-
-    def back_to_results(self, show=True):
-        self._play_gen += 1  # cancel any stream that is still resolving
+    def leave_player(self):
+        """Navigating away from the player. With the mini player open the
+        video keeps playing; otherwise it stops."""
         if self._fullscreen:
             self.toggle_fullscreen()
-        self._stop_playback()
-        self.player_view.set_busy(False)
+        self.player_view.close_overlays()
+        if self.playback.pip is None:
+            self.playback.unload()
+
+    def back_to_results(self, show=True):
+        self.leave_player()
         if show:
             self.show_view(self._return_view)
 
-    def _view_before_player(self):
+    def view_before_player(self):
         return self._view if self._view not in (None, "player") else self._return_view
 
-    def _back_label(self):
+    def back_label(self):
         return "Back to " + VIEW_LABELS.get(self._return_view, "results")
 
     # -------------------------------------------------------------- keys
 
     def _bind_keys(self):
-        r = self.root
-        r.bind("<Escape>", self._on_escape)
-        r.bind("<F11>", lambda e: self.toggle_fullscreen())
-        for key, action in (("<space>", self.toggle_pause),
-                            ("<Left>", lambda: self.seek_by(-5000)),
-                            ("<Right>", lambda: self.seek_by(5000)),
-                            ("f", self.toggle_fullscreen)):
-            r.bind(key, lambda e, a=action: self._player_key(e, a))
+        self.bind_player_keys(self.root)
 
-    def _player_key(self, event, action):
-        if self._view != "player":
-            return
-        if isinstance(event.widget, tk.Entry):
-            return  # typing in a text box (CTkEntry wraps a tk.Entry)
+    def bind_player_keys(self, widget):
+        widget.bind("<Key>", self._on_key, add="+")
+
+    def _on_key(self, event):
+        if isinstance(event.widget, tk.Entry) or isinstance(self.root.focus_get(), tk.Entry):
+            if event.keysym != "Escape":
+                return None  # typing in a text box (CTkEntry wraps a tk.Entry)
+        pb = self.playback
+        key = event.keysym
+        shift = bool(event.state & 0x1)
+        if key == "Escape":
+            self._on_escape()
+            return "break"
+        if key == "F11":
+            self.toggle_fullscreen()
+            return "break"
+        in_player = self._view == "player" or pb.pip is not None
+        if not in_player or not pb.active:
+            return None
+        v = self.player_view
+        char = event.char
+        actions = {
+            "space": pb.toggle_pause, "k": pb.toggle_pause, "K": pb.toggle_pause,
+            "Left": lambda: pb.seek_by(-10000 if shift else -5000),
+            "Right": lambda: pb.seek_by(10000 if shift else 5000),
+            "Up": lambda: pb.change_volume(5),
+            "Down": lambda: pb.change_volume(-5),
+            "m": pb.toggle_mute, "M": pb.toggle_mute,
+            "l": pb.toggle_loop, "L": pb.toggle_loop,
+            "b": pb.cycle_ab, "B": pb.cycle_ab,
+            "c": pb.toggle_captions, "C": pb.toggle_captions,
+            "n": pb.play_next, "N": pb.play_next,
+            "p": pb.toggle_pip, "P": pb.toggle_pip,
+            "s": lambda: self._view == "player" and pb.toggle_panel(),
+            "S": lambda: self._view == "player" and pb.toggle_panel(),
+            "f": self.toggle_fullscreen, "F": self.toggle_fullscreen,
+            "less": lambda: pb.step_rate(-1), "greater": lambda: pb.step_rate(1),
+            "comma": lambda: pb.frame_step(False), "period": lambda: pb.frame_step(True),
+            "question": lambda: self._view == "player" and v.toggle_shortcuts(),
+        }
+        action = actions.get(key)
+        if action is None and char in "<>?,.":
+            action = {"<": actions["less"], ">": actions["greater"], "?": actions["question"],
+                      ",": actions["comma"], ".": actions["period"]}.get(char) if char else None
+        if action is None and len(char) == 1 and char.isdigit():
+            action = lambda d=int(char): pb.jump_percent(d * 10)
+        if action is None:
+            return None
+        if key in ("f", "F") and pb.pip is not None:
+            return None
         action()
         return "break"
 
     def _on_escape(self, _event=None):
+        if self._view == "player" and self.player_view.close_overlays():
+            return
         if self._fullscreen:
             self.toggle_fullscreen()
         elif self._view == "player" and not isinstance(self.root.focus_get(), tk.Entry):
@@ -561,12 +511,7 @@ class App:
 
     def close(self):
         self.worker.close()
-        if self._tick_job:
-            self.root.after_cancel(self._tick_job)
-        if self.player:
-            self.player.release()
-            self.player = None
-        self.relay.shutdown()
+        self.playback.close()
         self.thumbs.clear()
         self.proxy = None
         self.root.destroy()

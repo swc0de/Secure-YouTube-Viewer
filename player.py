@@ -59,8 +59,24 @@ def vlc_install_help() -> str:
     return common + how
 
 
+# Picture adjustments (VLC "adjust" filter): name -> (min, max, default).
+ADJUST_RANGES = {
+    "brightness": (0.0, 2.0, 1.0),
+    "contrast": (0.0, 2.0, 1.0),
+    "saturation": (0.0, 3.0, 1.0),
+    "hue": (-180.0, 180.0, 0.0),
+    "gamma": (0.1, 3.0, 1.0),
+}
+ASPECTS = ("fit", "fill", "16:9", "4:3", "21:9")
+MAX_VOLUME = 200  # libVLC amplifies above 100 %
+
+
 class Player:
-    """One libVLC instance + media player drawn into `video_frame`."""
+    """One libVLC instance + media player drawn into a Tk frame.
+
+    Nothing here touches the disk: media, audio and subtitle slaves are all
+    opened from URLs (YouTube, or the local relay when a proxy is set).
+    """
 
     def __init__(self, video_frame):
         self.vlc = load_vlc()
@@ -87,17 +103,54 @@ class Player:
             self.mp.set_xwindow(handle)
         self._attached = True
 
+    def move_to(self, frame):
+        """Draw into another Tk frame (the mini player) without restarting playback.
+
+        libVLC reads the window handle only when it creates its video output,
+        so the video track is switched off and on again to rebuild it there.
+        """
+        self._frame = frame
+        self._attached = False
+        self._attach()
+        track = self.mp.video_get_track()
+        if track is not None and track >= 0:
+            now = self.mp.get_time()
+            self.mp.video_set_track(-1)
+            self.mp.video_set_track(track)
+            # The new video output can only start drawing at a keyframe; a
+            # seek to the same moment makes VLC decode from the last one
+            # instead of waiting (seconds, on long-GOP streams) for the next.
+            if now and now > 0:
+                self.mp.set_time(now)
+
     # -- playback ---------------------------------------------------------
 
-    def play(self, url: str, user_agent: str = USER_AGENT):
+    def play(self, url: str, audio_url: str | None = None, subtitle_url: str | None = None,
+             start_ms: int = 0, user_agent: str = USER_AGENT):
+        """Play `url`. Above 720p, `audio_url` is YouTube's separate audio
+        stream, added as an input slave so VLC plays both in sync without
+        ffmpeg. `subtitle_url` (SRT) is added the same way."""
         self._attach()
         media = self.instance.media_new(url)
         media.add_option(f":http-user-agent={user_agent}")
         media.add_option(":http-referrer=")
         media.add_option(":no-http-forward-cookies")
+        if start_ms > 0:
+            media.add_option(f":start-time={start_ms / 1000:.3f}")
+        if audio_url:
+            media.slaves_add(self.vlc.MediaSlaveType.audio, 4, audio_url)
+        if subtitle_url:
+            media.slaves_add(self.vlc.MediaSlaveType.subtitle, 4, subtitle_url)
         self.mp.set_media(media)
         media.release()
         self.mp.play()
+
+    def set_subtitle(self, url: str | None):
+        """Switch subtitles while playing; None turns them off."""
+        if url:
+            self.mp.add_slave(self.vlc.MediaSlaveType.subtitle, url, True)
+        else:
+            self.mp.video_set_spu(-1)
 
     def toggle_pause(self):
         if self.mp.get_state() == self.vlc.State.Ended:
@@ -105,6 +158,9 @@ class Player:
             self.mp.play()
         else:
             self.mp.pause()
+
+    def set_paused(self, paused: bool):
+        self.mp.set_pause(1 if paused else 0)
 
     def stop(self):
         self.mp.stop()
@@ -114,6 +170,9 @@ class Player:
 
     def state(self):
         return self.mp.get_state()
+
+    def is_paused(self) -> bool:
+        return self.mp.get_state() == self.vlc.State.Paused
 
     def is_error(self) -> bool:
         return self.mp.get_state() == self.vlc.State.Error
@@ -134,15 +193,65 @@ class Player:
     def length_ms(self) -> int:
         return max(0, self.mp.get_length())
 
-    def seek_by(self, delta_ms: int):
+    def set_time(self, ms: int):
         length = self.length_ms()
-        target = max(0, self.time_ms() + delta_ms)
+        ms = max(0, int(ms))
         if length:
-            target = min(target, length - 500)
-        self.mp.set_time(int(target))
+            ms = min(ms, length - 250)
+        self.mp.set_time(ms)
+
+    def seek_by(self, delta_ms: int):
+        self.set_time(self.time_ms() + delta_ms)
+
+    def next_frame(self):
+        """Show the next frame (pauses first). Exact: VLC decodes one frame."""
+        if not self.is_paused():
+            self.set_paused(True)
+        self.mp.next_frame()
+
+    # -- audio ------------------------------------------------------------
 
     def set_volume(self, volume: int):
-        self.mp.audio_set_volume(int(volume))
+        self.mp.audio_set_volume(int(min(max(volume, 0), MAX_VOLUME)))
+
+    def set_mute(self, muted: bool):
+        self.mp.audio_set_mute(bool(muted))
+
+    def set_rate(self, rate: float):
+        self.mp.set_rate(float(rate))
+
+    def set_audio_delay(self, ms: int):
+        self.mp.audio_set_delay(int(ms) * 1000)   # libVLC wants microseconds
+
+    def set_subtitle_delay(self, ms: int):
+        self.mp.video_set_spu_delay(int(ms) * 1000)
+
+    # -- picture ----------------------------------------------------------
+
+    def set_adjust(self, values: dict):
+        """Brightness / contrast / saturation / hue / gamma (see ADJUST_RANGES)."""
+        opt = self.vlc.VideoAdjustOption
+        neutral = all(abs(values.get(k, d) - d) < 1e-3 for k, (_lo, _hi, d) in ADJUST_RANGES.items())
+        self.mp.video_set_adjust_int(opt.Enable, 0 if neutral else 1)
+        if neutral:
+            return
+        for name, member in (("brightness", opt.Brightness), ("contrast", opt.Contrast),
+                             ("saturation", opt.Saturation), ("hue", opt.Hue),
+                             ("gamma", opt.Gamma)):
+            lo, hi, default = ADJUST_RANGES[name]
+            self.mp.video_set_adjust_float(member, float(min(max(values.get(name, default), lo), hi)))
+
+    def set_aspect(self, aspect: str, view_w: int = 16, view_h: int = 9):
+        """fit: whole picture; fill: crop to the window; or force a ratio."""
+        if aspect == "fill":
+            self.mp.video_set_aspect_ratio(None)
+            self.mp.video_set_crop_geometry(f"{max(1, view_w)}:{max(1, view_h)}")
+        elif aspect in ASPECTS and aspect != "fit":
+            self.mp.video_set_crop_geometry(None)
+            self.mp.video_set_aspect_ratio(aspect)
+        else:
+            self.mp.video_set_crop_geometry(None)
+            self.mp.video_set_aspect_ratio(None)
 
     def release(self):
         try:

@@ -1,16 +1,15 @@
-"""Player view: a large centred video stage with an overlaid control bar,
-and the title / channel below it.
+"""Player view: a large centred video stage with an overlaid control bar
+(ui/controlbar.py), and the title / channel below it.
 
-The control bar is one tk.Canvas drawn by hand, so it can fade: Tk widgets
-can't be semi-transparent, so "fading" blends every colour towards the
-video's black background over a few frames, then hides the bar.
+Menus, the video settings panel, the shortcuts list and the "Up next" card
+open over the video (ui/player_panels.py). While any of them is open the
+control bar stays visible instead of fading out.
 """
 
 from __future__ import annotations
 
 import time
 import tkinter as tk
-import tkinter.font as tkfont
 
 from PIL import Image, ImageDraw
 
@@ -18,7 +17,9 @@ import theme
 
 from . import icons
 from .cards import fmt_time
+from .controlbar import ControlBar
 from .ctk_setup import FONT_MEDIUM, ctk
+from .player_panels import PopupMenu, SettingsPanel, ShortcutsOverlay, UpNextCard
 from .widgets import Spinner, StateView, animate, ctk_font, ghost_button
 
 HEADER_H = 52
@@ -29,223 +30,6 @@ def raise_widget(widget):
     widget.tk.call("raise", widget._w)
 INFO_H = 128
 CLICK_DELAY_MS = 230  # wait this long to tell a click from a double-click
-
-
-class ControlBar(tk.Canvas):
-    """Seek bar, play/pause, time, volume and fullscreen, all on one canvas."""
-
-    def __init__(self, parent, on_toggle, on_seek, on_volume, on_fullscreen, on_preview):
-        super().__init__(parent, height=theme.px(theme.CONTROL_H), bg=theme.VIDEO_BG,
-                         highlightthickness=0, bd=0, cursor="hand2")
-        self.on_toggle, self.on_seek, self.on_volume = on_toggle, on_seek, on_volume
-        self.on_fullscreen, self.on_preview = on_fullscreen, on_preview
-        self.position = 0.0
-        self.time_ms = 0
-        self.length_ms = 0
-        self.playing = False
-        self.volume = 80
-        self.fullscreen = False
-        self.alpha = 1.0
-        self.hover = None
-        self.drag = None
-        self.drag_value = 0.0
-        self.font = tkfont.Font(font=theme.font(theme.FS_SM, "bold"))
-        self.bind("<Configure>", lambda e: self.draw())
-        self.bind("<Motion>", self._motion)
-        self.bind("<Enter>", self._motion)  # e.g. bar fades in under a still pointer
-        self.bind("<Leave>", self._leave)
-        self.bind("<ButtonPress-1>", self._press)
-        self.bind("<B1-Motion>", self._drag)
-        self.bind("<ButtonRelease-1>", self._release)
-
-    # -- geometry -----------------------------------------------------------
-
-    def _geo(self):
-        w = max(self.winfo_width(), 200)
-        pad = theme.px(theme.SP_4)
-        g = {
-            "w": w, "pad": pad,
-            "seek_y": theme.px(14), "seek_x0": pad, "seek_x1": w - pad,
-            "row_y": theme.px(42),
-            "play_x": pad + theme.px(16),
-            "time_x": pad + theme.px(44),
-            "fs_x": w - pad - theme.px(16),
-            "hit": theme.px(18),
-        }
-        g["vol_x1"] = g["fs_x"] - theme.px(32)
-        g["vol_x0"] = g["vol_x1"] - theme.px(theme.VOLUME_W)
-        g["vol_icon_x"] = g["vol_x0"] - theme.px(22)
-        return g
-
-    def _region(self, x, y):
-        g = self._geo()
-        if abs(y - g["seek_y"]) <= theme.px(theme.SEEK_HIT_H) / 2 and \
-                g["seek_x0"] - 6 <= x <= g["seek_x1"] + 6:
-            return "seek"
-        if abs(y - g["row_y"]) <= g["hit"]:
-            if abs(x - g["play_x"]) <= g["hit"]:
-                return "play"
-            if abs(x - g["fs_x"]) <= g["hit"]:
-                return "fullscreen"
-            if abs(x - g["vol_icon_x"]) <= g["hit"]:
-                return "volume_icon"
-            if g["vol_x0"] - 6 <= x <= g["vol_x1"] + 6:
-                return "volume"
-        return None
-
-    def _frac(self, x, x0, x1):
-        return min(max((x - x0) / max(1, x1 - x0), 0.0), 1.0)
-
-    # -- drawing ------------------------------------------------------------
-
-    def _c(self, color):
-        return theme.blend(theme.VIDEO_BG, color, self.alpha)
-
-    def _icon(self, name):
-        a = round(self.alpha * 8) / 8  # quantised so the icon cache stays small
-        return icons.photo(name, theme.px(theme.ICON_MD), theme.blend(theme.VIDEO_BG,
-                                                                      theme.CONTROL_ICON, a))
-
-    def draw(self):
-        self.delete("all")
-        g = self._geo()
-        w, h = g["w"], self.winfo_height()
-        self.create_rectangle(0, 0, w, h, fill=self._c(theme.CONTROL_BG), width=0)
-
-        # Seek bar
-        seek_active = self.hover == "seek" or self.drag == "seek"
-        th = theme.px(theme.SEEK_H_HOVER if seek_active else theme.SEEK_H)
-        x0, x1, y = g["seek_x0"], g["seek_x1"], g["seek_y"]
-        pos = self.drag_value if self.drag == "seek" else self.position
-        self.create_line(x0, y, x1, y, width=th, capstyle="round", fill=self._c(theme.CONTROL_TRACK))
-        if seek_active and self.hover_x is not None and self.drag != "seek":
-            hx = min(max(self.hover_x, x0), x1)
-            px_pos = x0 + (x1 - x0) * pos
-            if hx > px_pos:
-                self.create_line(px_pos, y, hx, y, width=th, capstyle="round",
-                                 fill=self._c(theme.blend(theme.CONTROL_TRACK, theme.TEXT, 0.35)))
-        fill_x = x0 + (x1 - x0) * pos
-        if fill_x > x0:
-            self.create_line(x0, y, fill_x, y, width=th, capstyle="round", fill=self._c(theme.ACCENT))
-        if seek_active:
-            r = theme.px(7)
-            self.create_oval(fill_x - r, y - r, fill_x + r, y + r, width=0,
-                             fill=self._c(theme.ACCENT_HOVER))
-
-        # Hover halos behind icons
-        ry = g["row_y"]
-        hr = theme.px(18)
-        for region, cx in (("play", g["play_x"]), ("fullscreen", g["fs_x"]),
-                           ("volume_icon", g["vol_icon_x"])):
-            if self.hover == region:
-                self.create_oval(cx - hr, ry - hr, cx + hr, ry + hr, width=0,
-                                 fill=self._c(theme.CONTROL_HOVER))
-
-        self.create_image(g["play_x"], ry, image=self._icon("pause" if self.playing else "play"))
-        text = f"{fmt_time(self.time_ms // 1000)}  /  {fmt_time(self.length_ms // 1000)}"
-        if self.drag == "seek":
-            text = f"{fmt_time(self.drag_value * self.length_ms / 1000)}  /  " \
-                   f"{fmt_time(self.length_ms // 1000)}"
-        self.create_text(g["time_x"], ry, text=text, anchor="w", font=self.font,
-                         fill=self._c(theme.CONTROL_ICON))
-
-        vol = self.drag_value if self.drag == "volume" else self.volume / 100
-        vol_icon = "volume_mute" if vol <= 0 else ("volume_low" if vol < 0.5 else "volume")
-        self.create_image(g["vol_icon_x"], ry, image=self._icon(vol_icon))
-        vx0, vx1 = g["vol_x0"], g["vol_x1"]
-        vt = theme.px(4)
-        self.create_line(vx0, ry, vx1, ry, width=vt, capstyle="round",
-                         fill=self._c(theme.CONTROL_TRACK))
-        vx = vx0 + (vx1 - vx0) * vol
-        if vx > vx0:
-            self.create_line(vx0, ry, vx, ry, width=vt, capstyle="round",
-                             fill=self._c(theme.CONTROL_ICON))
-        kr = theme.px(6 if self.hover == "volume" or self.drag == "volume" else 5)
-        self.create_oval(vx - kr, ry - kr, vx + kr, ry + kr, width=0, fill=self._c(theme.CONTROL_ICON))
-
-        self.create_image(g["fs_x"], ry, image=self._icon(
-            "fullscreen_exit" if self.fullscreen else "fullscreen"))
-
-    hover_x = None
-
-    # -- state --------------------------------------------------------------
-
-    def set_state(self, position, time_ms, length_ms, playing):
-        changed = (position, time_ms // 1000, length_ms, playing) != (
-            self.position, self.time_ms // 1000, self.length_ms, self.playing)
-        self.position, self.time_ms, self.length_ms, self.playing = (
-            position, time_ms, length_ms, playing)
-        if changed and self.drag is None:
-            self.draw()
-
-    def set_alpha(self, alpha):
-        self.alpha = alpha
-        self.draw()
-
-    # -- events -------------------------------------------------------------
-
-    def _motion(self, e):
-        region = self._region(e.x, e.y)
-        self.hover = region
-        self.hover_x = e.x
-        if region == "seek" or self.drag == "seek":
-            g = self._geo()
-            frac = self._frac(e.x, g["seek_x0"], g["seek_x1"])
-            self.on_preview(frac, e.x)
-        else:
-            self.on_preview(None, 0)
-        self.draw()
-
-    def _leave(self, _e):
-        if self.drag:
-            return
-        self.hover = None
-        self.hover_x = None
-        self.on_preview(None, 0)
-        self.draw()
-
-    def _press(self, e):
-        g = self._geo()
-        region = self._region(e.x, e.y)
-        if region == "seek":
-            self.drag = "seek"
-            self.drag_value = self._frac(e.x, g["seek_x0"], g["seek_x1"])
-        elif region == "volume":
-            self.drag = "volume"
-            self.drag_value = self._frac(e.x, g["vol_x0"], g["vol_x1"])
-            self.on_volume(int(self.drag_value * 100))
-        elif region == "play":
-            self.on_toggle()
-        elif region == "fullscreen":
-            self.on_fullscreen()
-        self.draw()
-        return "break"
-
-    def _drag(self, e):
-        g = self._geo()
-        if self.drag == "seek":
-            self.drag_value = self._frac(e.x, g["seek_x0"], g["seek_x1"])
-            self.hover_x = e.x
-            self.on_preview(self.drag_value, e.x)
-        elif self.drag == "volume":
-            self.drag_value = self._frac(e.x, g["vol_x0"], g["vol_x1"])
-            self.on_volume(int(self.drag_value * 100))
-        self.draw()
-        return "break"
-
-    def _release(self, e):
-        if self.drag == "seek":
-            self.position = self.drag_value
-            self.on_seek(self.drag_value)
-        elif self.drag == "volume":
-            self.volume = int(self.drag_value * 100)
-            self.on_volume(self.volume)
-        self.drag = None
-        self.hover = self._region(e.x, e.y)
-        if self.hover != "seek":
-            self.on_preview(None, 0)
-        self.draw()
-        return "break"
 
 
 def _avatar(name: str, size: int):
@@ -270,9 +54,14 @@ def _avatar(name: str, size: int):
 
 
 class PlayerView(ctk.CTkFrame):
-    def __init__(self, parent, on_back, on_toggle, on_seek, on_volume, on_fullscreen):
+    """on_action(name, *args) receives every control: "toggle", "seek",
+    "volume", "mute", "skip_back", "skip_fwd", "next", "loop", "ab",
+    "captions", "speed", "quality", "chapters", "settings", "pip",
+    "fullscreen" (menu buttons also get the button's x position)."""
+
+    def __init__(self, parent, on_back, on_action):
         super().__init__(parent, fg_color=theme.BG, corner_radius=0)
-        self.on_toggle, self.on_fullscreen = on_toggle, on_fullscreen
+        self.on_action = on_action
         self.fullscreen = False
         self.playing = False
         self._controls_visible = True
@@ -281,6 +70,12 @@ class PlayerView(ctk.CTkFrame):
         self._last_move = time.monotonic()
         self._watch_job = None
         self._click_job = None
+        self.menu: PopupMenu | None = None
+        self.menu_kind = None
+        self.panel_open = False
+        self._panel_anim = None
+        self.shortcuts: ShortcutsOverlay | None = None
+        self.up_next: UpNextCard | None = None
 
         # Header (back button)
         # Plain tk frames: CustomTkinter refuses width/height in place().
@@ -295,13 +90,14 @@ class PlayerView(ctk.CTkFrame):
         self.video_frame.place(x=0, y=0, relwidth=1, relheight=1)
         self.spinner = Spinner(self.stage, size=56)
         self.error = StateView(self.stage)
-        self.controls = ControlBar(self.stage, on_toggle=on_toggle, on_seek=on_seek,
-                                   on_volume=on_volume, on_fullscreen=on_fullscreen,
-                                   on_preview=self._preview)
+        self.notice = StateView(self.stage)        # "Audio only" / "Playing in mini player"
+        self.controls = ControlBar(self.stage, on_action=self._bar_action)
         self.bubble = ctk.CTkLabel(self.stage, text="", fg_color=theme.TOOLTIP_BG,
                                    bg_color=theme.VIDEO_BG, corner_radius=theme.R_SM,
                                    text_color=theme.TEXT, font=ctk_font(theme.FS_SM, "bold"),
                                    height=28)
+        self.panel = SettingsPanel(self.stage, on_change=lambda k, v: self.on_action("panel", k, v),
+                                   on_close=self.close_panel)
         for w in (self.video_frame, self.stage):
             w.bind("<Button-1>", self._video_click)
             w.bind("<Double-Button-1>", self._video_double_click)
@@ -323,7 +119,11 @@ class PlayerView(ctk.CTkFrame):
                                        fg_color=theme.SURFACE_2, text_color=theme.TEXT_2,
                                        font=ctk_font(theme.FS_SM), compound="left")
         self.route_chip.pack(side="right")
+        self.stream_chip = ctk.CTkLabel(row, text="", height=30, corner_radius=15,
+                                        fg_color=theme.SURFACE_2, text_color=theme.TEXT_2,
+                                        font=ctk_font(theme.FS_SM))
 
+        self.on_stage_resized = None   # set by the playback controller
         self.bind("<Configure>", lambda e: self.layout())
 
     # -- layout ---------------------------------------------------------------
@@ -349,11 +149,20 @@ class PlayerView(ctk.CTkFrame):
             self.info.place(x=x, y=header_h + vh + theme.px(theme.SP_4), width=vw)
             self.title.configure(wraplength=max(200, vw / theme.SCALE - 8))
         self._place_controls()
+        if self.on_stage_resized is not None:
+            self.after_idle(self.on_stage_resized)
+        if self.panel_open and self._panel_anim is None:
+            self._place_panel(1.0)
+        if self.menu is not None:
+            self._place_menu()
 
     def _place_controls(self):
         if self._controls_visible:
             self.controls.place(x=0, rely=1.0, relwidth=1, anchor="sw")
             raise_widget(self.controls)
+
+    def stage_size(self):
+        return max(1, self.stage.winfo_width()), max(1, self.stage.winfo_height())
 
     # -- content --------------------------------------------------------------
 
@@ -362,10 +171,15 @@ class PlayerView(ctk.CTkFrame):
 
     def set_loading(self, title, channel):
         self.hide_error()
+        self.hide_notice()
+        self.hide_up_next()
+        self.close_menu()
         self.title.configure(text=title or "Loading…")
         self.set_channel(channel)
         self.route_chip.pack_forget()
-        self.controls.set_state(0.0, 0, 0, False)
+        self.stream_chip.pack_forget()
+        self.controls.set_state(position=0.0, time_ms=0, length_ms=0, playing=False,
+                                chapters=[], chapter_title="", ab=(None, None))
         self.set_busy(True)
         self.show_controls()
 
@@ -386,6 +200,14 @@ class PlayerView(ctk.CTkFrame):
             image=icons.ctk_image("shield_check" if proxied else "globe", theme.ICON_SM,
                                   theme.ACCENT if proxied else theme.TEXT_2))
 
+    def set_stream_info(self, text):
+        """Small chip next to the route, e.g. "1080p · video + audio"."""
+        if text:
+            self.stream_chip.configure(text=f"   {text}   ")
+            self.stream_chip.pack(side="right", padx=(0, theme.SP_2))
+        else:
+            self.stream_chip.pack_forget()
+
     def set_busy(self, busy):
         if busy:
             self.spinner.place(relx=0.5, rely=0.5, anchor="center")
@@ -397,6 +219,7 @@ class PlayerView(ctk.CTkFrame):
 
     def show_error(self, title, message, actions):
         self.set_busy(False)
+        self.hide_notice()
         self.error.set("alert", title, message, actions, tone="error")
         self.error.place(relx=0.5, rely=0.45, anchor="center")
         self.error.lift()
@@ -404,11 +227,21 @@ class PlayerView(ctk.CTkFrame):
     def hide_error(self):
         self.error.place_forget()
 
-    def update_state(self, position, time_ms, length_ms, playing, volume):
-        self.playing = playing
-        if self.controls.drag != "volume":
-            self.controls.volume = volume
-        self.controls.set_state(position, time_ms, length_ms, playing)
+    def show_notice(self, icon, title, message="", actions=()):
+        """A calm message over the video (audio-only mode, mini player)."""
+        self.notice.set(icon, title, message, actions)
+        self.notice.place(relx=0.5, rely=0.42, anchor="center")
+        raise_widget(self.notice)
+
+    def hide_notice(self):
+        self.notice.place_forget()
+
+    def update_state(self, **state):
+        self.playing = state.get("playing", self.playing)
+        if self.controls.drag == "volume":
+            state.pop("volume", None)
+            state.pop("muted", None)
+        self.controls.set_state(**state)
 
     def set_fullscreen(self, fullscreen):
         self.fullscreen = fullscreen
@@ -416,6 +249,157 @@ class PlayerView(ctk.CTkFrame):
         self.layout()
         self.controls.draw()
         self.poke()
+
+    # -- control bar actions --------------------------------------------------
+
+    def _bar_action(self, name, *args):
+        self.poke()
+        if name == "preview":
+            self._preview(*args)
+        elif name == "tip":
+            self._tip(*args)
+        else:
+            self.on_action(name, *args)
+
+    # -- pop-up menus -----------------------------------------------------------
+
+    def show_menu(self, kind, title, items, on_pick, anchor_x):
+        """Open (or, if the same one is open, close) a menu above the control bar."""
+        if self.menu is not None and self.menu_kind == kind:
+            self.close_menu()
+            return
+        self.close_menu()
+        self.close_shortcuts()
+
+        def pick(value):
+            self.close_menu()
+            on_pick(value)
+
+        self.menu = PopupMenu(self.stage, title, items, pick, self.close_menu)
+        self.menu_kind = kind
+        self._menu_anchor = anchor_x
+        self._place_menu()
+        self.menu.scroll_to_selected()
+        self.show_controls()
+
+    def _place_menu(self):
+        if self.menu is None:
+            return
+        self.menu.update_idletasks()
+        sw, sh = self.stage_size()
+        mw = self.menu.winfo_reqwidth()
+        mh = self.menu.winfo_reqheight()
+        x = int(min(max(self._menu_anchor - mw / 2, theme.px(theme.SP_2)), sw - mw - theme.px(theme.SP_2)))
+        bottom = sh - self.controls.winfo_reqheight() - theme.px(theme.SP_2)
+        y = max(theme.px(theme.SP_2), bottom - mh)
+        self.menu.place(x=x, y=y)
+        raise_widget(self.menu)
+
+    def close_menu(self):
+        if self.menu is not None:
+            self.menu.destroy()
+            self.menu = None
+            self.menu_kind = None
+
+    # -- settings panel ---------------------------------------------------------
+
+    def toggle_panel(self):
+        (self.close_panel if self.panel_open else self.open_panel)()
+
+    def open_panel(self):
+        if self.panel_open:
+            return
+        self.close_menu()
+        self.close_shortcuts()
+        self.panel_open = True
+        self._slide_panel(0.0, 1.0)
+        self.show_controls()
+
+    def close_panel(self):
+        if not self.panel_open:
+            return
+        self.panel_open = False
+        self._slide_panel(1.0, 0.0)
+
+    def _place_panel(self, t):
+        sw, sh = self.stage_size()
+        pw = min(theme.px(theme.PANEL_W), sw - theme.px(theme.SP_4))
+        bottom = sh - (self.controls.winfo_reqheight() if self._controls_visible else 0)
+        x = int(sw - pw * t)
+        self.panel.place(x=x, y=0, width=pw, height=max(80, bottom))
+        raise_widget(self.panel)
+
+    def _slide_panel(self, start, end):
+        if self._panel_anim:
+            self._panel_anim.cancel()
+
+        def step(t):
+            self._place_panel(start + (end - start) * t)
+
+        def done():
+            self._panel_anim = None
+            if not self.panel_open:
+                self.panel.place_forget()
+
+        self._panel_anim = animate(self, theme.TRANSITION_MS, step, done)
+
+    # -- shortcuts overlay --------------------------------------------------------
+
+    def toggle_shortcuts(self):
+        if self.shortcuts is not None:
+            self.close_shortcuts()
+            return
+        self.close_menu()
+        self.shortcuts = ShortcutsOverlay(self, on_close=self.close_shortcuts)
+        self.shortcuts.place(relx=0.5, rely=0.5, anchor="center")
+        raise_widget(self.shortcuts)
+
+    def close_shortcuts(self):
+        if self.shortcuts is not None:
+            self.shortcuts.destroy()
+            self.shortcuts = None
+
+    # -- up next -------------------------------------------------------------------
+
+    def show_up_next(self, title, seconds, on_play, on_cancel):
+        self.hide_up_next()
+
+        def play():
+            self.hide_up_next()
+            on_play()
+
+        def cancel():
+            self.hide_up_next()
+            on_cancel()
+
+        self.up_next = UpNextCard(self.stage, title, seconds, play, cancel)
+        self.up_next.place(relx=1.0, x=-theme.px(theme.SP_4), rely=1.0,
+                           y=-(self.controls.winfo_reqheight() + theme.px(theme.SP_4)), anchor="se")
+        raise_widget(self.up_next)
+        self.show_controls()
+
+    def hide_up_next(self):
+        if self.up_next is not None:
+            self.up_next.stop()
+            self.up_next.destroy()
+            self.up_next = None
+
+    def close_overlays(self) -> bool:
+        """Esc: close the topmost overlay. Returns False if nothing was open."""
+        if self.shortcuts is not None:
+            self.close_shortcuts()
+        elif self.menu is not None:
+            self.close_menu()
+        elif self.panel_open:
+            self.close_panel()
+        else:
+            return False
+        return True
+
+    @property
+    def overlay_open(self) -> bool:
+        return (self.menu is not None or self.panel_open or self.shortcuts is not None
+                or self.up_next is not None)
 
     # -- control bar auto-hide ----------------------------------------------
 
@@ -428,6 +412,8 @@ class PlayerView(ctk.CTkFrame):
         if self._watch_job is not None:
             self.after_cancel(self._watch_job)
             self._watch_job = None
+        self.close_menu()
+        self.close_shortcuts()
         self.show_controls(animated=False)
 
     def poke(self):
@@ -448,7 +434,7 @@ class PlayerView(ctk.CTkFrame):
         idle = (time.monotonic() - self._last_move) * 1000
         over_controls = self._pointer_over(self.controls, pointer)
         if (idle > theme.CONTROLS_HIDE_MS and self.playing and not over_controls
-                and self.controls.drag is None):
+                and self.controls.drag is None and not self.overlay_open):
             self.hide_controls()
         self._watch_job = self.after(150, self._watch)
 
@@ -512,29 +498,52 @@ class PlayerView(ctk.CTkFrame):
         if frac is None or not self.controls.length_ms:
             self.bubble.place_forget()
             return
-        self.bubble.configure(text=f"  {fmt_time(frac * self.controls.length_ms / 1000)}  ")
+        seconds = frac * self.controls.length_ms / 1000
+        text = fmt_time(seconds)
+        chapter = next((c for c in self.controls.chapters if c.start <= seconds < c.end), None)
+        if chapter is not None:
+            title = chapter.title if len(chapter.title) <= 40 else chapter.title[:39] + "…"
+            text = f"{text}  ·  {title}"
+        self._tip(text, x, above=theme.px(36))
+
+    def _tip(self, text, x, above=None):
+        if not text:
+            self.bubble.place_forget()
+            return
+        self.bubble.configure(text=f"  {text}  ")
         self.bubble.update_idletasks()
         bw = self.bubble.winfo_reqwidth()
         sw = self.stage.winfo_width()
         bx = int(min(max(x - bw / 2, theme.px(theme.SP_2)), sw - bw - theme.px(theme.SP_2)))
-        by = self.stage.winfo_height() - self.controls.winfo_height() - theme.px(36)
+        by = self.stage.winfo_height() - self.controls.winfo_height() - (above or theme.px(12)) \
+            - (0 if above else theme.px(20))
         self.bubble.place(x=bx, y=by)
-        self.bubble.lift()
+        raise_widget(self.bubble)
 
     # -- clicks on the video -------------------------------------------------
 
     def _video_click(self, _e):
         self.poke()
+        if self.close_overlays_on_click():
+            return
         if self._click_job:
             self.after_cancel(self._click_job)
         self._click_job = self.after(CLICK_DELAY_MS, self._single_click)
 
+    def close_overlays_on_click(self) -> bool:
+        """A click on the video first closes an open menu / panel."""
+        if self.menu is not None or self.panel_open:
+            self.close_menu()
+            self.close_panel()
+            return True
+        return False
+
     def _single_click(self):
         self._click_job = None
-        self.on_toggle()
+        self.on_action("toggle")
 
     def _video_double_click(self, _e):
         if self._click_job:
             self.after_cancel(self._click_job)
             self._click_job = None
-        self.on_fullscreen()
+        self.on_action("fullscreen")

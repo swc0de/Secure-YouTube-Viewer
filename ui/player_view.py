@@ -357,6 +357,9 @@ class PlayerView(ctk.CTkFrame):
 
     # -- content --------------------------------------------------------------
 
+    def set_back_label(self, text):
+        self.back_button.configure(text="  " + text)
+
     def set_loading(self, title, channel):
         self.hide_error()
         self.title.configure(text=title or "Loading…")

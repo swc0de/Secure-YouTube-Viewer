@@ -18,8 +18,9 @@ import http.cookiejar
 import io
 import os
 import re
-from dataclasses import dataclass
-from urllib.parse import parse_qs, urlparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 import yt_dlp
@@ -56,6 +57,8 @@ class SearchResult:
     title: str
     channel: str
     duration: int | None
+    view_count: int | None = None
+    timestamp: int | None = None   # upload time (approximate, from "3 days ago")
 
     @property
     def thumbnail_url(self) -> str:
@@ -186,6 +189,8 @@ def _ydl_opts(proxy: str | None, **extra) -> dict:
         "js_runtimes": {"deno": {}, "node": {}, "bun": {}, "quickjs": {}},
         # Never download extra solver code from the internet at run time.
         "remote_components": [],
+        # Turn "3 days ago" in listings into an (approximate) upload time.
+        "extractor_args": {"youtubetab": {"approximate_date": [""]}},
     }
     if proxy:
         opts["proxy"] = proxy
@@ -213,18 +218,211 @@ def search(query: str, proxy: str | None, count: int = SEARCH_RESULTS) -> list[S
             info = ydl.extract_info(f"ytsearch{count}:{query}", download=False)
     except Exception as exc:  # yt_dlp raises many types
         raise _friendly(exc) from None
-    results = []
+    return _entries_to_results(info)
+
+
+def _int_or_none(value):
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _entries_to_results(info, videos_only=False) -> list[SearchResult]:
+    """Turn yt_dlp's flat playlist/search entries into SearchResults.
+
+    videos_only also drops Shorts, live streams and premieres (anything
+    without a fixed length), which don't belong in a "top videos" list.
+    """
+    results, seen = [], set()
     for entry in (info or {}).get("entries") or []:
+        if not entry:
+            continue
         vid = entry.get("id") or ""
-        if not is_video_id(vid):
+        if not is_video_id(vid) or vid in seen:
             continue  # skip channels/playlists that sneak into results
+        if videos_only and ("/shorts/" in (entry.get("url") or "")
+                            or not entry.get("duration")
+                            or entry.get("live_status") in ("is_live", "is_upcoming")):
+            continue
+        seen.add(vid)
         results.append(SearchResult(
             video_id=vid,
             title=entry.get("title") or "(untitled)",
             channel=entry.get("channel") or entry.get("uploader") or "",
-            duration=int(entry["duration"]) if entry.get("duration") else None,
+            duration=_int_or_none(entry.get("duration")),
+            view_count=_int_or_none(entry.get("view_count")),
+            timestamp=_int_or_none(entry.get("timestamp") or entry.get("release_timestamp")),
         ))
     return results
+
+
+# --------------------------------------------------------------------------
+# Home page: "top videos right now"
+# --------------------------------------------------------------------------
+#
+# YouTube removed its Trending page (/feed/trending) in July 2025, and the
+# YouTube Charts site's data API refuses requests that don't come from its own
+# web page. What still works through yt_dlp, with no cookies or account:
+#
+#   * The official chart playlists published by YouTube's "YouTube Music
+#     Global Charts" channel (Daily / Weekly Top Music Videos). These are
+#     ranked by YouTube itself and updated every day; music only.
+#   * YouTube search with filters: uploaded this week (or month), videos only,
+#     sorted by view count. YouTube's sort is loose, so we re-rank by the
+#     view count it reports.
+#
+# Each category tries its sources in order. A source that fails or returns
+# fewer than HOME_COUNT videos is topped up from the next one, so the page is
+# only empty when every source failed.
+
+HOME_COUNT = 25
+
+# Search filter ("sp") values: sort by view count + upload date + type video.
+SP_THIS_WEEK = "CAMSBAgDEAE="
+SP_THIS_MONTH = "CAMSBAgEEAE="
+
+CHART_DAILY_MUSIC_GLOBAL = "PL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0"   # Daily Top Music Videos - Global
+CHART_WEEKLY_MUSIC_GLOBAL = "PL4fGSI1pDJn5kI81J1fYWK5eZRl1zJ5kM"  # Top 100 Music Videos Global
+CHARTS_CHANNEL = "YouTube Music Global Charts"
+
+
+@dataclass(frozen=True)
+class FeedSource:
+    """One place the home page can get a ranked list of videos from."""
+    label: str                       # shown to the user, e.g. "YouTube Charts · ..."
+    playlist: str | None = None      # an official chart playlist ID, or...
+    queries: tuple[str, ...] = ()    # ...view-sorted searches merged into one list
+    sp: str = SP_THIS_WEEK
+
+
+@dataclass(frozen=True)
+class HomeCategory:
+    key: str
+    label: str
+    sources: tuple[FeedSource, ...]
+
+
+HOME_CATEGORIES: tuple[HomeCategory, ...] = (
+    HomeCategory("all", "All", (
+        FeedSource("Most viewed uploads this week", queries=("the", "video", "official")),
+        FeedSource("Most viewed uploads this month", queries=("the", "video", "official"),
+                   sp=SP_THIS_MONTH),
+        FeedSource("YouTube Charts · Top Music Videos (Global, weekly)",
+                   playlist=CHART_WEEKLY_MUSIC_GLOBAL),
+    )),
+    HomeCategory("music", "Music", (
+        FeedSource("YouTube Charts · Daily Top Music Videos (Global)",
+                   playlist=CHART_DAILY_MUSIC_GLOBAL),
+        FeedSource("YouTube Charts · Top Music Videos (Global, weekly)",
+                   playlist=CHART_WEEKLY_MUSIC_GLOBAL),
+        FeedSource("Most viewed music videos this week",
+                   queries=("official music video", "official video")),
+    )),
+    HomeCategory("gaming", "Gaming", (
+        FeedSource("Most viewed gaming videos this week", queries=("gaming", "gameplay")),
+        FeedSource("Most viewed gaming videos this month", queries=("gaming", "gameplay"),
+                   sp=SP_THIS_MONTH),
+    )),
+    HomeCategory("movies", "Movies & Trailers", (
+        FeedSource("Most viewed trailers this week", queries=("official trailer", "teaser trailer")),
+        FeedSource("Most viewed trailers this month", queries=("official trailer", "trailer"),
+                   sp=SP_THIS_MONTH),
+    )),
+)
+HOME_CATEGORY_KEYS = tuple(c.key for c in HOME_CATEGORIES)
+
+
+@dataclass
+class TopFeed:
+    category: str
+    videos: list[SearchResult]
+    sources: list[str]                                  # labels of the sources used
+    failed: list[tuple[str, str]] = field(default_factory=list)  # (label, reason)
+
+    @property
+    def used_fallback(self) -> bool:
+        return bool(self.failed) or len(self.sources) > 1
+
+
+def _list_url(url: str, proxy: str | None, limit: int) -> dict:
+    opts = _ydl_opts(proxy, extract_flat="in_playlist", noplaylist=False,
+                     playlistend=limit, lazy_playlist=False)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
+
+
+def fetch_source(source: FeedSource, proxy: str | None,
+                 count: int = HOME_COUNT) -> list[SearchResult]:
+    """Ranked videos from one source. Raises YouTubeError on failure."""
+    try:
+        if source.playlist:
+            info = _list_url(f"https://www.youtube.com/playlist?list={source.playlist}",
+                             proxy, count + 10)
+            return _entries_to_results(info, videos_only=True)
+        # Several view-sorted searches, run in parallel and merged, so one
+        # odd query can't dominate the list.
+        urls = [
+            "https://www.youtube.com/results?" + urlencode({"search_query": q, "sp": source.sp})
+            for q in source.queries
+        ]
+        with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+            infos = list(pool.map(lambda u: _list_url(u, proxy, 40), urls))
+    except YouTubeError:
+        raise
+    except Exception as exc:  # yt_dlp raises many types
+        raise _friendly(exc) from None
+    merged, seen = [], set()
+    for info in infos:
+        for video in _entries_to_results(info, videos_only=True):
+            if video.video_id not in seen:
+                seen.add(video.video_id)
+                merged.append(video)
+    merged.sort(key=lambda v: v.view_count or 0, reverse=True)
+    return merged
+
+
+def home_category(key: str) -> HomeCategory:
+    for category in HOME_CATEGORIES:
+        if category.key == key:
+            return category
+    raise InputError("Unknown category.")
+
+
+def fetch_top(category: str, proxy: str | None, count: int = HOME_COUNT,
+              fetch=None) -> TopFeed:
+    """The top `count` videos for a home page category, via the fallback chain.
+
+    `fetch` (default fetch_source) is the per-source loader; tests pass their
+    own to simulate failures.
+    """
+    fetch = fetch or fetch_source
+    cat = home_category(category)
+    feed = TopFeed(category, [], [])
+    seen: set[str] = set()
+    for source in cat.sources:
+        try:
+            videos = fetch(source, proxy, count)
+        except Exception as exc:  # noqa: BLE001 - recorded, then the next source is tried
+            feed.failed.append((source.label, str(exc) or type(exc).__name__))
+            continue
+        fresh = [v for v in videos if v.video_id not in seen]
+        if not fresh:
+            feed.failed.append((source.label, "returned no videos"))
+            continue
+        if len(videos) < count:
+            feed.failed.append((source.label, f"returned only {len(videos)} videos"))
+        seen.update(v.video_id for v in fresh)
+        feed.videos.extend(fresh)
+        feed.sources.append(source.label)
+        if len(feed.videos) >= count:
+            break
+    if not feed.videos:
+        reason = feed.failed[-1][1] if feed.failed else "no sources are configured"
+        raise YouTubeError(f"None of the {len(cat.sources)} sources for {cat.label} answered. "
+                           f"Last error: {reason}")
+    feed.videos = feed.videos[:count]
+    return feed
 
 
 def resolve_stream(video_id: str, proxy: str | None) -> Stream:
@@ -295,15 +493,38 @@ class _NoCookies(http.cookiejar.DefaultCookiePolicy):
         return False
 
 
-def fetch_thumbnail(session: requests.Session, result: SearchResult, size=(320, 180)):
-    """Download a thumbnail into memory and return a PIL image (never touches disk)."""
+def fetch_thumbnail(session: requests.Session, result: SearchResult, size=(320, 180),
+                    hires: bool = False):
+    """Download a thumbnail into memory and return a PIL image (never touches disk).
+
+    hires asks for the large 16:9 frame (used by the home page's featured
+    video) and falls back to the 4:3 "hq" image, cropped to 16:9.
+    """
     from PIL import Image
 
-    resp = session.get(result.thumbnail_url, timeout=15)
+    if not is_video_id(result.video_id):
+        raise InputError("Invalid video ID.")
+    if hires:
+        # Built from the validated ID only, never from a URL YouTube sent us.
+        for name, crop in (("maxresdefault", False), ("hqdefault", True)):
+            resp = session.get(f"https://i.ytimg.com/vi/{result.video_id}/{name}.jpg", timeout=15)
+            if resp.status_code == 200:
+                break
+        else:
+            crop = False
+            resp = session.get(result.thumbnail_url, timeout=15)
+    else:
+        crop = False
+        resp = session.get(result.thumbnail_url, timeout=15)
     resp.raise_for_status()
     if len(resp.content) > 2_000_000:
         raise YouTubeError("Thumbnail too large")
     img = Image.open(io.BytesIO(resp.content))
     img = img.convert("RGB")
+    if crop:  # 4:3 frame with black bars: keep the 16:9 middle
+        w, h = img.size
+        band = int(w * 9 / 16)
+        top = (h - band) // 2
+        img = img.crop((0, top, w, top + band))
     img.thumbnail(size)
     return img

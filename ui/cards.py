@@ -30,6 +30,39 @@ def fmt_time(seconds) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def fmt_views(count) -> str:
+    if count is None:
+        return ""
+    count = int(count)
+    for div, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if count >= div:
+            value = count / div
+            text = f"{value:.1f}" if value < 10 else f"{value:.0f}"
+            return f"{text.removesuffix('.0')}{suffix} views"
+    return "1 view" if count == 1 else f"{count} views"
+
+
+def fmt_age(timestamp, now=None) -> str:
+    if not timestamp:
+        return ""
+    seconds = max(0, (now or time.time()) - timestamp)
+    for unit, size in (("year", 365 * 86400), ("month", 30 * 86400), ("week", 7 * 86400),
+                       ("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds >= size:
+            n = int(seconds // size)
+            return f"{n} {unit}{'' if n == 1 else 's'} ago"
+    return "just now"
+
+
+def fmt_stats(result) -> str:
+    """'1.2M views · 3 days ago', or whichever half is known."""
+    if result is None:
+        return ""
+    parts = [fmt_views(getattr(result, "view_count", None)),
+             fmt_age(getattr(result, "timestamp", None))]
+    return " · ".join(p for p in parts if p)
+
+
 # ------------------------------------------------------------ thumbnails
 
 def _round_mask(w, h, r):
@@ -50,8 +83,34 @@ def _badge_font(size):
     return _BADGE_FONTS[size]
 
 
-def render_thumb(src, tw, th, margin, hover=False, badge=None, placeholder=False):
-    """RGBA image (tw+2m x th+2m): rounded thumbnail, optional badge and hover ring."""
+def _pill(body, text, x, y, fs, fill, anchor="se"):
+    """Draw a small rounded label onto `body`. (x, y) is the anchor corner."""
+    font = _badge_font(fs)
+    d = ImageDraw.Draw(body)
+    x0, y0, x1, y1 = d.textbbox((0, 0), text, font=font)
+    pad_x, pad_y = round(fs * 0.55), round(fs * 0.28)
+    bw, bh = (x1 - x0) + 2 * pad_x, (y1 - y0) + 2 * pad_y
+    bx = x - bw if "e" in anchor else x
+    by = y - bh if "s" in anchor else y
+    layer = Image.new("RGBA", body.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    ld.rounded_rectangle((bx, by, bx + bw, by + bh), radius=max(2, round(bh * 0.32)), fill=fill)
+    ld.text((bx + pad_x - x0, by + pad_y - y0), text, font=font,
+            fill=theme.hex_to_rgb(theme.TEXT_ON_ACCENT) + (255,))
+    body.alpha_composite(layer)
+
+
+def rank_fill(rank):
+    """Top three get the red accent; the rest a dark glass pill."""
+    if rank is not None and rank <= 3:
+        return theme.hex_to_rgb(theme.ACCENT) + (235,)
+    return (0, 0, 0, 190)
+
+
+def render_thumb(src, tw, th, margin, hover=False, badge=None, placeholder=False, rank=None,
+                 rank_fs=None):
+    """RGBA image (tw+2m x th+2m): rounded thumbnail, optional duration badge,
+    optional rank pill (top-left) and hover ring."""
     r = theme.px(theme.R_LG)
     out = Image.new("RGBA", (tw + 2 * margin, th + 2 * margin), (0, 0, 0, 0))
     if hover:
@@ -68,21 +127,12 @@ def render_thumb(src, tw, th, margin, hover=False, badge=None, placeholder=False
         if hover:
             body = ImageEnhance.Brightness(body).enhance(1.12)
         body = body.convert("RGBA")
-    if badge:
-        fs = theme.px(theme.FS_XS)
-        font = _badge_font(fs)
-        d = ImageDraw.Draw(body)
-        x0, y0, x1, y1 = d.textbbox((0, 0), badge, font=font)
-        pad_x, pad_y = theme.px(6), theme.px(3)
-        bw, bh = (x1 - x0) + 2 * pad_x, (y1 - y0) + 2 * pad_y
-        bx, by = tw - bw - theme.px(8), th - bh - theme.px(8)
-        layer = Image.new("RGBA", body.size, (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-        ld.rounded_rectangle((bx, by, bx + bw, by + bh), radius=theme.px(theme.R_SM) - 1,
-                             fill=(0, 0, 0, 205))
-        ld.text((bx + pad_x - x0, by + pad_y - y0), badge, font=font,
-                fill=theme.hex_to_rgb(theme.TEXT_ON_ACCENT) + (255,))
-        body.alpha_composite(layer)
+    if badge and not placeholder:
+        _pill(body, badge, tw - theme.px(8), th - theme.px(8), theme.px(theme.FS_XS),
+              (0, 0, 0, 205))
+    if rank is not None:
+        _pill(body, f"#{rank}", theme.px(8), theme.px(8), rank_fs or theme.px(theme.FS_SM),
+              rank_fill(rank), anchor="nw")
     body.putalpha(_round_mask(tw, th, r))
     out.alpha_composite(body, (margin, margin))
     if hover:
@@ -108,10 +158,11 @@ def _rounded_points(x0, y0, x1, y1, r):
 class VideoCard(tk.Canvas):
     """One search result. `result=None` makes it a full skeleton card."""
 
-    def __init__(self, parent, result, width, on_click=None):
+    def __init__(self, parent, result, width, on_click=None, rank=None):
         super().__init__(parent, bg=theme.BG, highlightthickness=0, bd=0,
                          cursor="hand2" if result else "arrow")
         self.result = result
+        self.rank = rank
         self.video_id = result.video_id if result else None
         self.on_click = on_click
         self.source = None            # PIL thumbnail (memory only)
@@ -140,7 +191,8 @@ class VideoCard(tk.Canvas):
         line = self.title_font.metrics("linespace")
         meta = self.meta_font.metrics("linespace")
         self.text_y = self.lift_px + self.m + self.th + theme.px(theme.SP_2)
-        self.h = self.text_y + 2 * line + theme.px(theme.SP_1) + meta + theme.px(theme.SP_2)
+        # Two title lines, channel, then "views · age".
+        self.h = self.text_y + 2 * line + theme.px(theme.SP_1) + 2 * meta + theme.px(theme.SP_2)
         self.configure(width=self.w, height=self.h)
         self._photos.clear()
         self.redraw()
@@ -170,9 +222,11 @@ class VideoCard(tk.Canvas):
                     x + bar / 2, y, x + self.tw * frac, y, width=bar, capstyle="round",
                     fill=theme.SKELETON))
             y = self.text_y + 2 * line + theme.px(theme.SP_1) + self.meta_font.metrics("linespace") / 2
-            self._shimmer_items.append(self.create_line(
-                x + bar / 2, y, x + self.tw * 0.4, y, width=theme.px(9), capstyle="round",
-                fill=theme.SKELETON))
+            for frac in (0.4, 0.28):
+                self._shimmer_items.append(self.create_line(
+                    x + bar / 2, y, x + self.tw * frac, y, width=theme.px(9), capstyle="round",
+                    fill=theme.SKELETON))
+                y += self.meta_font.metrics("linespace")
             return
         line = self.title_font.metrics("linespace")
         lines = clamp_text(self.title_font, self.result.title, self.tw - theme.px(2), 2)
@@ -180,9 +234,16 @@ class VideoCard(tk.Canvas):
             self.create_text(x + 1, self.text_y + i * line, text=text, anchor="nw",
                              font=self.title_font, fill=theme.TEXT, tags=("title",))
         channel = clamp_text(self.meta_font, self.result.channel or "", self.tw, 1)[0]
-        self.create_text(x + 1, self.text_y + len(lines) * line + theme.px(theme.SP_1), text=channel,
+        y = self.text_y + len(lines) * line + theme.px(theme.SP_1)
+        self.create_text(x + 1, y, text=channel,
                          anchor="nw", font=self.meta_font,
                          fill=theme.TEXT if self.hovered else theme.TEXT_2, tags=("meta",))
+        stats = fmt_stats(self.result)
+        if stats:
+            stats = clamp_text(self.meta_font, stats, self.tw, 1)[0]
+            self.create_text(x + 1, y + self.meta_font.metrics("linespace"), text=stats,
+                             anchor="nw", font=self.meta_font, fill=theme.TEXT_3,
+                             tags=("stats",))
 
     def _thumb_y(self):
         return int(round(self.lift_px * (1 - self._lift)))
@@ -191,7 +252,8 @@ class VideoCard(tk.Canvas):
         key = ("hover" if hover else "normal", self.thumb_state)
         if key not in self._photos:
             badge = fmt_time(self.result.duration) if self.result and self.result.duration else None
-            img = render_thumb(self.source, self.tw, self.th, self.m, hover=hover, badge=badge)
+            img = render_thumb(self.source, self.tw, self.th, self.m, hover=hover, badge=badge,
+                               rank=self.rank)
             self._photos[key] = ImageTk.PhotoImage(img, master=self)
         return self._photos[key]
 
@@ -214,8 +276,8 @@ class VideoCard(tk.Canvas):
         self.source = image
         self.thumb_state = "ready" if image is not None else "failed"
         self._photos.clear()
-        start = render_thumb(None, self.tw, self.th, self.m, placeholder=True)
-        end = render_thumb(image, self.tw, self.th, self.m,
+        start = render_thumb(None, self.tw, self.th, self.m, placeholder=True, rank=self.rank)
+        end = render_thumb(image, self.tw, self.th, self.m, rank=self.rank,
                            badge=fmt_time(self.result.duration) if self.result.duration else None)
         self.redraw()
         steps = {}
@@ -265,6 +327,7 @@ class ResultsGrid(ctk.CTkFrame):
     def __init__(self, parent, on_card_click):
         super().__init__(parent, fg_color=theme.BG, corner_radius=0)
         self.on_card_click = on_card_click
+        self.rank_start: int | None = None  # number the cards from here (home page)
         self.cards: list[VideoCard] = []
         self._cols = 0
         self._card_w = 0
@@ -327,6 +390,10 @@ class ResultsGrid(ctk.CTkFrame):
             if card.video_id == video_id and card.thumb_state == "loading":
                 card.set_thumbnail(image)
 
+    def pending_thumbnails(self):
+        """Results whose thumbnail hasn't arrived yet."""
+        return [c.result for c in self.cards if c.result and c.thumb_state == "loading"]
+
     def contains(self, widget) -> bool:
         return widget is not None and str(widget).startswith(str(self.canvas))
 
@@ -349,9 +416,10 @@ class ResultsGrid(ctk.CTkFrame):
         self.cards = []
         self.canvas.yview_moveto(0)
         self._compute_columns()
-        for result in results:
+        for i, result in enumerate(results):
+            rank = None if self.rank_start is None else self.rank_start + i
             self.cards.append(VideoCard(self.cards_frame, result, self._card_w,
-                                        on_click=self.on_card_click))
+                                        on_click=self.on_card_click, rank=rank))
         self._grid_cards()
         self._ensure_shimmer()
 
@@ -378,6 +446,10 @@ class ResultsGrid(ctk.CTkFrame):
             for card in self.cards:
                 card.set_width(self._card_w)
             self._grid_cards()
+        self._after_relayout()
+
+    def _after_relayout(self):
+        """Hook for subclasses that lay out more than the card grid."""
 
     def _grid_cards(self):
         for c in range(max(self._cols, 1) + 8):
@@ -389,13 +461,16 @@ class ResultsGrid(ctk.CTkFrame):
 
     # -- shimmer ----------------------------------------------------------
 
+    def _shimmer_targets(self):
+        return self.cards
+
     def _ensure_shimmer(self):
         if self._shimmer_job is None:
             self._shimmer()
 
     def _shimmer(self):
         self._shimmer_job = None
-        active = [c for c in self.cards if c.needs_shimmer]
+        active = [c for c in self._shimmer_targets() if c.needs_shimmer]
         if not active:
             return
         now = time.monotonic() * 1000 / theme.SHIMMER_PERIOD_MS

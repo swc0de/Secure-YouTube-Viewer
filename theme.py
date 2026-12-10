@@ -100,6 +100,10 @@ CARD_GAP = 20
 CARD_GLOW = 8               # margin around thumbnails for the hover glow
 CARD_LIFT = 4               # px a card rises on hover
 GRID_PAD = 28
+HERO_WIDE_MIN_W = 860       # below this the featured video stacks vertically
+HERO_THUMB_FRAC = 0.58      # share of the hero's width taken by its thumbnail
+HERO_BUTTON_W = 132
+CHIP_H = 34
 
 CONTROL_H = 64
 SEEK_HIT_H = 18             # clickable height of the seek bar

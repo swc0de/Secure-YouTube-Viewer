@@ -25,15 +25,23 @@ class Worker:
             threading.Thread(target=self._run, name=f"worker-{i}", daemon=True).start()
         self.root.after(POLL_MS, self._pump)
 
-    def submit(self, fn, *args, on_ok=None, on_err=None):
-        self._tasks.put((fn, args, on_ok, on_err))
+    def submit(self, fn, *args, on_ok=None, on_err=None, group=None):
+        """Queue fn(*args). `group` lets cancel_pending() drop only one
+        page's jobs (e.g. a new search mustn't cancel home page thumbnails)."""
+        self._tasks.put((fn, args, on_ok, on_err, group))
 
-    def cancel_pending(self):
+    def cancel_pending(self, group=None):
+        """Drop queued (not yet started) jobs: all of them, or one group's."""
+        keep = []
         try:
             while True:
-                self._tasks.get_nowait()
+                task = self._tasks.get_nowait()
+                if group is not None and task[4] != group:
+                    keep.append(task)
         except queue.Empty:
             pass
+        for task in keep:
+            self._tasks.put(task)
 
     def close(self):
         self._closed = True
@@ -41,7 +49,7 @@ class Worker:
 
     def _run(self):
         while True:
-            fn, args, on_ok, on_err = self._tasks.get()
+            fn, args, on_ok, on_err, _group = self._tasks.get()
             if self._closed:
                 continue
             try:

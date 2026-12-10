@@ -208,6 +208,16 @@ def _eye_off(p):
     p.line((4, 4), (20, 20))
 
 
+def _refresh(p):
+    p.arc(12, 12, 7.5, 35, 292)
+    p.poly((19.2, 7.4), (16.9, 2.4), (13.9, 8.2))
+
+
+def _trending(p):
+    p.line((3.5, 17.5), (9.5, 11.5), (13, 15), (20, 8))
+    p.line((15, 7.5), (20.5, 7.5), (20.5, 13))
+
+
 def _logo(p):
     # The app mark: a red shield with a white play triangle.
     p.rgb = theme.hex_to_rgb(theme.ACCENT) + (255,)
@@ -224,7 +234,8 @@ _DRAW = {
     "settings": _settings, "shield": _shield, "shield_check": _shield_check,
     "menu": _menu, "back": _back, "close": _close, "info": _info, "alert": _alert,
     "check": _check, "warning": _warning, "video": _video, "wifi_off": _wifi_off,
-    "globe": _globe, "eye_off": _eye_off, "logo": _logo,
+    "globe": _globe, "eye_off": _eye_off, "logo": _logo, "refresh": _refresh,
+    "trending": _trending,
 }
 
 

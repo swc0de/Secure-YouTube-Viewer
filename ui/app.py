@@ -33,6 +33,8 @@ from .worker import Worker
 
 APP_TITLE = "Secure YouTube Viewer"
 THUMB_SIZE = (320, 180)
+HERO_THUMB_SIZE = (1280, 720)
+VIEW_LABELS = {"home": "Home", "results": "results", "settings": "Settings"}
 
 
 def create_root() -> ctk.CTk:
@@ -71,7 +73,15 @@ class App:
         self._playing_seen = False
         self._tick_job = None
         self._view = None
+        self._return_view = "home"   # where "Back" in the player goes
         self._transition = None
+
+        # Home page data: in memory only, reused for the session.
+        self.home_category = youtube.HOME_CATEGORY_KEYS[0]
+        self.home_feeds: dict[str, youtube.TopFeed] = {}
+        self.home_thumbs: dict[str, object] = {}       # video_id -> PIL image
+        self.home_hero_thumbs: dict[str, object] = {}  # video_id -> large PIL image
+        self._home_gen: dict[str, int] = {}
 
         root.report_callback_exception = self._report_exception
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -88,8 +98,10 @@ class App:
         self.content.grid(row=1, column=1, sticky="nsew")
 
         self.views = {
-            "home": HomeView(self.content, on_focus_search=self.topbar.focus,
-                             on_open_settings=lambda: self.navigate("settings")),
+            "home": HomeView(self.content,
+                             categories=[(c.key, c.label) for c in youtube.HOME_CATEGORIES],
+                             on_play=self.play, on_category=self.load_home,
+                             on_refresh=lambda: self.load_home(self.home_category, refresh=True)),
             "results": ResultsGrid(self.content, on_card_click=self.play),
             "player": PlayerView(self.content, on_back=self.back_to_results,
                                  on_toggle=self.toggle_pause, on_seek=self.seek,
@@ -98,6 +110,7 @@ class App:
                                      on_clear=lambda: self.set_proxy(None)),
         }
         self.grid: ResultsGrid = self.views["results"]
+        self.home: HomeView = self.views["home"]
         self.player_view: PlayerView = self.views["player"]
         self.settings: SettingsView = self.views["settings"]
         self.grid.show_state("search", "Search for something",
@@ -109,6 +122,7 @@ class App:
         self.root.bind_all("<Button-5>", self._on_wheel, add="+")
         self._bind_keys()
         self.show_view("home", animated=False)
+        self.load_home(self.home_category)
         self.topbar.focus()
         # Tell the user right away if VLC is missing (search still works).
         root.after(400, self._check_vlc)
@@ -138,7 +152,8 @@ class App:
         if old is not None:
             old.place_forget()
         self._view = name
-        self.sidebar.set_active({"results": "search", "player": "search"}.get(name, name))
+        nav = self._return_view if name == "player" else name
+        self.sidebar.set_active({"results": "search"}.get(nav, nav))
         offset = theme.px(36)
         new.place(x=offset if animated else 0, y=0, relwidth=1, relheight=1)
         new.lift()
@@ -207,6 +222,87 @@ class App:
             self.toast("Connecting directly: YouTube can see your IP address.", "warning",
                        "Proxy disabled")
 
+    # --------------------------------------------------------------- home
+
+    def load_home(self, category, refresh=False):
+        """Show a home page category: from memory if we have it, else fetch it."""
+        if category not in youtube.HOME_CATEGORY_KEYS:
+            return
+        self.home_category = category
+        self.worker.cancel_pending("home")  # old category's queued thumbnails
+        feed = None if refresh else self.home_feeds.get(category)
+        if feed is not None:
+            self.home.show_feed(feed)
+            self._load_home_thumbs(feed)
+            return
+        gen = self._home_gen.get(category, 0) + 1
+        self._home_gen[category] = gen
+        self.home.show_loading(category)
+        self.worker.submit(youtube.fetch_top, category, self.proxy,
+                           on_ok=lambda feed: self._on_home_feed(gen, feed),
+                           on_err=lambda exc: self._on_home_error(gen, category, exc),
+                           group="home")
+
+    def _on_home_feed(self, gen, feed):
+        if gen != self._home_gen.get(feed.category):
+            return
+        self.home_feeds[feed.category] = feed
+        self._prune_home_thumbs()
+        if feed.category != self.home_category:
+            return
+        self.home.show_feed(feed)
+        self._load_home_thumbs(feed)
+        failed = [label for label, _reason in feed.failed if label not in feed.sources]
+        if failed:
+            self.toast(f"“{failed[0]}” isn't available right now, so this list comes from "
+                       f"{' + '.join(feed.sources)}.", "info", "Using a backup source")
+
+    def _on_home_error(self, gen, category, exc):
+        if gen != self._home_gen.get(category) or category != self.home_category:
+            return
+        self.home.show_error(category, str(exc),
+                             on_retry=lambda: self.load_home(category, refresh=True))
+
+    def _prune_home_thumbs(self):
+        keep = {v.video_id for feed in self.home_feeds.values() for v in feed.videos}
+        for cache in (self.home_thumbs, self.home_hero_thumbs):
+            for video_id in [k for k in cache if k not in keep]:
+                del cache[video_id]
+
+    def _load_home_thumbs(self, feed):
+        """Fill the page from memory; fetch the rest in parallel on the workers."""
+        hero = self.home.hero_pending()
+        if hero is not None:
+            if hero.video_id in self.home_hero_thumbs:
+                self.home.set_hero_thumbnail(hero.video_id, self.home_hero_thumbs[hero.video_id])
+            else:
+                self.worker.submit(self._load_home_thumb, hero, True,
+                                   on_ok=self._on_home_thumb,
+                                   on_err=lambda exc, r=hero: self._on_home_thumb((r.video_id, None, True)),
+                                   group="home")
+        for result in self.home.pending_thumbnails():
+            if result.video_id in self.home_thumbs:
+                self.home.set_thumbnail(result.video_id, self.home_thumbs[result.video_id])
+                continue
+            self.worker.submit(self._load_home_thumb, result, False,
+                               on_ok=self._on_home_thumb,
+                               on_err=lambda exc, r=result: self._on_home_thumb((r.video_id, None, False)),
+                               group="home")
+
+    def _load_home_thumb(self, result, hires):
+        size = HERO_THUMB_SIZE if hires else THUMB_SIZE
+        image = youtube.fetch_thumbnail(self._session(), result, size, hires=hires)
+        return result.video_id, image, hires
+
+    def _on_home_thumb(self, data):
+        video_id, image, hires = data
+        if image is not None:
+            (self.home_hero_thumbs if hires else self.home_thumbs)[video_id] = image  # memory only
+        if hires:
+            self.home.set_hero_thumbnail(video_id, image)
+        else:
+            self.home.set_thumbnail(video_id, image)
+
     # ------------------------------------------------------------- search
 
     def submit(self, text):
@@ -224,14 +320,15 @@ class App:
         self._search_gen += 1
         gen = self._search_gen
         self.last_query = query
-        self.worker.cancel_pending()
+        self.worker.cancel_pending("search")
         if self._view == "player":
             self.back_to_results(show=False)
         self.show_view("results")
         self.grid.show_loading(query)
         self.worker.submit(youtube.search, query, self.proxy,
                            on_ok=lambda res: self._on_results(gen, query, res),
-                           on_err=lambda exc: self._on_search_error(gen, query, exc))
+                           on_err=lambda exc: self._on_search_error(gen, query, exc),
+                           group="search")
 
     def _on_search_error(self, gen, query, exc):
         if gen != self._search_gen:
@@ -254,7 +351,8 @@ class App:
         for result in results:
             self.worker.submit(self._load_thumb, result,
                                on_ok=lambda data, g=gen: self._on_thumb(g, data),
-                               on_err=lambda exc, r=result, g=gen: self._on_thumb(g, (r.video_id, None)))
+                               on_err=lambda exc, r=result, g=gen: self._on_thumb(g, (r.video_id, None)),
+                               group="search")
 
     def _load_thumb(self, result):
         image = youtube.fetch_thumbnail(self._session(), result, THUMB_SIZE)
@@ -269,28 +367,32 @@ class App:
         self.grid.set_thumbnail(video_id, image)
 
     def _on_wheel(self, event):
-        if self._view != "results":
+        view = self.views.get(self._view)
+        if not isinstance(view, ResultsGrid):  # results and home
             return
         widget = self.root.winfo_containing(event.x_root, event.y_root)
-        if not self.grid.contains(widget):
+        if not view.contains(widget):
             return
         if event.num in (4, 5):  # X11 wheel buttons
-            self.grid.scroll(-3 if event.num == 4 else 3)
+            view.scroll(-3 if event.num == 4 else 3)
             return
         # Windows reports multiples of 120 per notch, macOS small raw deltas.
         notches = event.delta / 120 if abs(event.delta) >= 120 else event.delta
-        self.grid.scroll(-int(notches * 3) or (-1 if event.delta > 0 else 1))
+        view.scroll(-int(notches * 3) or (-1 if event.delta > 0 else 1))
 
     # ------------------------------------------------------------ playback
 
     def play(self, result: youtube.SearchResult):
         if not youtube.is_video_id(result.video_id):
             return
+        if self._view not in (None, "player"):
+            self._return_view = self._view  # "Back" returns to the page we came from
         if not self._ensure_player():
             return
         self._play_gen += 1
         gen = self._play_gen
         self._current = result
+        self.player_view.set_back_label(self._back_label())
         self.root.focus_set()  # so Space / arrows reach the player, not the search box
         self._stop_playback()
         self.show_view("player")
@@ -311,7 +413,7 @@ class App:
         try:
             self.player = Player(self.player_view.video_frame)
         except VLCUnavailable:
-            self.show_view("results" if self.last_query else "home", animated=False)
+            self.show_view(self._view_before_player(), animated=False)
             messagebox.showerror("VLC is not installed", vlc_install_help(), parent=self.root)
             return False
         return True
@@ -343,7 +445,7 @@ class App:
         self.player_view.show_error(
             "Can't play this video", str(exc),
             actions=[("Try again", lambda: current and self.play(current), True),
-                     ("Back to results", self.back_to_results, False)])
+                     (self._back_label(), self.back_to_results, False)])
 
     def _schedule_tick(self):
         if self._tick_job is None:
@@ -369,7 +471,7 @@ class App:
             self.player_view.show_error(
                 "Playback failed", message,
                 actions=[("Try again", lambda: current and self.play(current), True),
-                         ("Back to results", self.back_to_results, False)])
+                         (self._back_label(), self.back_to_results, False)])
             self.toast(message, "error", "Playback failed")
         self._schedule_tick()
 
@@ -421,7 +523,13 @@ class App:
         self._stop_playback()
         self.player_view.set_busy(False)
         if show:
-            self.show_view("results" if self.last_query or self.results else "home")
+            self.show_view(self._return_view)
+
+    def _view_before_player(self):
+        return self._view if self._view not in (None, "player") else self._return_view
+
+    def _back_label(self):
+        return "Back to " + VIEW_LABELS.get(self._return_view, "results")
 
     # -------------------------------------------------------------- keys
 
